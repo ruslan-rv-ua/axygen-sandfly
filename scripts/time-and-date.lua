@@ -15,11 +15,12 @@
 -- along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 local manifest = {
-  id = 'time-and-date',
+  id = 'axygen.time-and-date',
   name = 'Час',
   version = '1.0',
   author = 'Ruslan Iskov',
   description = 'Каже час, заряд батареї, день тижня і дату.',
+  homepage = 'https://github.com/ruslan-rv-ua/axygen-sandfly/blob/main/scripts/time-and-date.md',
   minApiVersion = 6,
   testedApiVersion = 8,
   -- Скрипт завантажується лише на час виконання команди.

@@ -15,12 +15,12 @@
 -- along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 local manifest = {
-  id = 'power-rivne',
+  id = 'axygen.power-rivne',
   name = 'Світло Рівне',
   version = '1.0',
   author = 'Ruslan Iskov',
   description = 'Графік відключень електроенергії в Рівному та області за даними Рівнеобленерго.',
-  homepage = 'https://www.roe.vsei.ua/disconnections',
+  homepage = 'https://github.com/ruslan-rv-ua/axygen-sandfly/blob/main/scripts/power-rivne.md',
   minApiVersion = 6,
   testedApiVersion = 8,
   -- Скрипт завантажується лише на час виконання команди.

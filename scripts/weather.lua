@@ -15,12 +15,12 @@
 -- along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 local manifest = {
-  id = 'weather',
+  id = 'axygen.weather',
   name = 'Погода',
   version = '1.0',
   author = 'Ruslan Iskov',
   description = 'Каже поточну погоду у вибраному місті. Дані OpenWeatherMap; потрібен власний ключ доступу.',
-  homepage = 'https://openweathermap.org/current',
+  homepage = 'https://github.com/ruslan-rv-ua/axygen-sandfly/blob/main/scripts/weather.md',
   minApiVersion = 6,
   testedApiVersion = 8,
   -- Скрипт завантажується лише на час виконання команди.

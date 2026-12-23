@@ -15,11 +15,12 @@
 -- along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 local manifest = {
-  id = 'dictation',
+  id = 'axygen.dictation',
   name = 'Диктант',
   version = '1.0',
   author = 'Ruslan Iskov',
   description = 'Голосове введення тексту зі словами-знаками: крапка, кома, абзац тощо. «Диктант» на початку фрази стирає старий текст, «видали останнє» стирає останнє слово.',
+  homepage = 'https://github.com/ruslan-rv-ua/axygen-sandfly/blob/main/scripts/dictation.md',
   minApiVersion = 6,
   testedApiVersion = 8,
   -- Скрипт завантажується лише на час виконання команди.
