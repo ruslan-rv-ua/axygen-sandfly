@@ -17,7 +17,7 @@
 local manifest = {
   id = 'axygen.power-rivne',
   name = 'Світло Рівне',
-  version = '2026.12.23.5',
+  version = '2026.12.23.6',
   author = 'Ruslan Iskov',
   description = 'Графік відключень електроенергії в Рівному та області за даними Рівнеобленерго.',
   homepage = 'https://github.com/ruslan-rv-ua/axygen-sandfly/blob/main/scripts/power-rivne.md',
@@ -311,31 +311,39 @@ local function without_hours(day)
   return day_name(day) .. ': ' .. day.text
 end
 
-local function day_text(day)
+-- Додає до lines день і кожне його відключення окремим рядком.
+local function add_day(lines, day)
   if #day.ranges == 0 then
-    return without_hours(day)
+    lines[#lines + 1] = without_hours(day)
+    return
   end
   local skip = day.offset == 0 and sf.settings.get('skipPast')
-  local parts = {}
+  local hours = {}
   for _, range in ipairs(day.ranges) do
     if not skip or range.to > minutes_now() then
-      parts[#parts + 1] = 'з ' .. clock(range.from) .. ' до ' .. clock(range.to)
+      hours[#hours + 1] = 'з ' .. clock(range.from) .. ' до ' .. clock(range.to)
     end
   end
-  if #parts == 0 then
-    return day_name(day) .. ': усі відключення за графіком уже минули'
+  if #hours == 0 then
+    lines[#lines + 1] = day_name(day) .. ': усі відключення за графіком уже минули'
+    return
   end
-  return day_name(day) .. ': ' .. table.concat(parts, ', ')
+  lines[#lines + 1] = day_name(day) .. ':'
+  table.move(hours, 1, #hours, #lines + 1, lines)
 end
 
--- Показує рядки у вікні, де їх можна перечитувати, доки користувач його не закриє.
+-- Показує вікно, де кожен рядок є окремим елементом: між ними переходять свайпом.
 local function show(title, lines)
-  local text = table.concat(lines, '\n')
-  local ok, err = pcall(sf.ui.text, title, text)
+  local items = {}
+  for index, line in ipairs(lines) do
+    items[index] = { type = 'label', label = line }
+  end
+  items[#items + 1] = { type = 'button', label = 'Закрити', close = true }
+  local ok, err = pcall(sf.ui.dialog, { title = title, items = items })
   if not ok then
     -- Наприклад, користувач вимкнув скрипту дозвіл показувати вікна.
     sf.log.warn('Вікно не відкрилося: ' .. tostring(err))
-    sf.speak(text)
+    sf.speak(table.concat(lines, '\n'))
   end
 end
 
@@ -400,7 +408,7 @@ on_command('schedule', 'Графік відключень', function(lines)
     return
   end
   for _, day in ipairs(days) do
-    lines[#lines + 1] = day_text(day)
+    add_day(lines, day)
   end
   lines[#lines + 1] = 'Черга ' .. turn .. '. Станом на ' .. updated
 end)
