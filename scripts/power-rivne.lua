@@ -17,7 +17,7 @@
 local manifest = {
   id = 'axygen.power-rivne',
   name = 'Світло Рівне',
-  version = '2026.12.23.2',
+  version = '2026.12.23.3',
   author = 'Ruslan Iskov',
   description = 'Графік відключень електроенергії в Рівному та області за даними Рівнеобленерго.',
   homepage = 'https://github.com/ruslan-rv-ua/axygen-sandfly/blob/main/scripts/power-rivne.md',
@@ -139,24 +139,57 @@ end
 
 -- Відкриває сторінку засобами Android без перевірки, хто видав сертифікат. sf.fetch так не вміє.
 -- Вимкнено перевірку лише для цього з'єднання. Скрипт нічого не надсилає, тільки читає графік.
+-- SandFly зупиняє код, що працює без перерви понад 2 секунди. Відлік починається знову після
+-- sf.sleep, тому робота поділена на короткі кроки.
 local function fetch_unverified()
-  local URLClass = java.import('java.net.URL')
-  local factory = java.import('android.net.SSLCertificateSocketFactory'):getInsecure(15000, nil)
-  local connection = java.new(URLClass, URL):openConnection()
+  local clock_ms = java.import('android.os.SystemClock')
+  local started = clock_ms:elapsedRealtime()
+  local function log(text)
+    sf.log.info(text .. ', ' .. math.floor(clock_ms:elapsedRealtime() - started) .. ' мс')
+  end
+  local factory = java.import('android.net.SSLCertificateSocketFactory'):getInsecure(6000, nil)
+  local connection = java.new(java.import('java.net.URL'), URL):openConnection()
   connection:setSSLSocketFactory(factory)
-  connection:setConnectTimeout(15000)
-  connection:setReadTimeout(15000)
+  connection:setConnectTimeout(6000)
+  connection:setReadTimeout(6000)
+  log("Пряме з'єднання підготовлено")
+  sf.sleep(10)
   local ok, result = pcall(function()
     local status = connection:getResponseCode()
+    sf.sleep(10)
+    log('Сайт відповів, код ' .. tostring(status))
     if status ~= 200 then
       return { ok = false, status = status }
     end
-    -- Scanner із таким роздільником віддає всю сторінку одним рядком.
-    local scanner = java.new(java.import('java.util.Scanner'), connection:getInputStream(), 'UTF-8')
-    scanner:useDelimiter('\\A')
-    return { ok = true, status = status, body = scanner:hasNext() and tostring(scanner:next()) or '' }
+    local stream = java.new(java.import('java.io.InputStreamReader'), connection:getInputStream(), 'UTF-8')
+    local reader = java.new(java.import('java.io.BufferedReader'), stream)
+    -- Потрібна лише частина сторінки: від таблиці до часу оновлення під нею.
+    local lines, count, inside = {}, 0, false
+    while true do
+      local line = reader:readLine()
+      if not line then
+        break
+      end
+      line = tostring(line)
+      count = count + 1
+      inside = inside or line:find('<table', 1, true) ~= nil
+      if inside then
+        lines[#lines + 1] = line
+        if line:find('Оновлено:', 1, true) then
+          break
+        end
+      end
+      if count % 100 == 0 then
+        sf.sleep(10)
+      end
+    end
+    log('Прочитано рядків: ' .. count .. ', з них із графіком: ' .. #lines)
+    sf.sleep(10)
+    return { ok = true, status = status, body = table.concat(lines, '\n') }
   end)
-  connection:disconnect()
+  pcall(function()
+    connection:disconnect()
+  end)
   if not ok then
     error(result, 0)
   end
@@ -170,7 +203,16 @@ local function fetch_page()
   if ok or not java or not tostring(response):find('Trust anchor', 1, true) then
     return ok, response
   end
-  return pcall(fetch_unverified)
+  sf.log.info('SandFly не довіряє сертифікату сайту, відкриваю сайт напряму')
+  sf.speak('Завантажую графік')
+  -- Якщо SandFly зупинить скрипт посеред роботи, користувач усе одно про це почує.
+  local timer = sf.setTimeout(function()
+    sf.log.error('Пряме завантаження не завершилося за 40 секунд')
+    sf.speak('Графік не завантажився. Причина в журналі скрипту.')
+  end, 40000)
+  local direct_ok, direct = pcall(fetch_unverified)
+  sf.clearTimer(timer)
+  return direct_ok, direct
 end
 
 -- Повертає графік і попередження, якщо графік збережений. Без графіка повертає nil і помилку.
@@ -184,6 +226,7 @@ local function load_schedule()
   else
     local schedule = parse(response.body)
     if schedule then
+      sf.log.info('Графік отримано, днів: ' .. #schedule.days .. ', оновлено: ' .. (schedule.updated or 'невідомо'))
       sf.storage.set('schedule', schedule)
       return schedule
     end
@@ -323,10 +366,12 @@ end
 
 -- Готує дані для команди. Про помилки каже сама й тоді повертає nil.
 local function prepare()
+  sf.log.info('Команду запущено')
   local turn = get_turn()
   if not turn then
     return nil
   end
+  sf.log.info('Черга ' .. turn .. ', звертаюся до сайту обленерго')
   local schedule, warning = load_schedule()
   if warning then
     sf.speak(warning)
