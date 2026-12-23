@@ -1,0 +1,355 @@
+-- Світло Рівне: графік відключень електроенергії в Рівному та області.
+-- Copyright (C) 2026 Ruslan Iskov
+--
+-- This program is free software: you can redistribute it and/or modify
+-- it under the terms of the GNU General Public License as published by
+-- the Free Software Foundation, either version 3 of the License, or
+-- (at your option) any later version.
+--
+-- This program is distributed in the hope that it will be useful,
+-- but WITHOUT ANY WARRANTY; without even the implied warranty of
+-- MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+-- GNU General Public License for more details.
+--
+-- You should have received a copy of the GNU General Public License
+-- along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+local manifest = {
+  id = 'power-rivne',
+  name = 'Світло Рівне',
+  version = '1.0',
+  author = 'Ruslan Iskov',
+  description = 'Графік відключень електроенергії в Рівному та області за даними Рівнеобленерго.',
+  homepage = 'https://www.roe.vsei.ua/disconnections',
+  minApiVersion = 6,
+  testedApiVersion = 8,
+  -- Скрипт завантажується лише на час виконання команди.
+  onDemand = true,
+  -- network: sf.fetch. speech: sf.speak. dialogs: список черг, якщо чергу ще не вибрано.
+  permissions = { 'network', 'speech', 'dialogs' },
+  settings = {
+    {
+      key = 'turn',
+      type = 'list',
+      title = 'Черга',
+      options = {
+        { value = 'none', label = 'Не вибрано' },
+        '1.1', '1.2', '2.1', '2.2', '3.1', '3.2',
+        '4.1', '4.2', '5.1', '5.2', '6.1', '6.2',
+      },
+    },
+    {
+      key = 'skipPast',
+      type = 'switch',
+      title = 'Пропускати години, які вже завершились',
+      default = true,
+    },
+  },
+  commands = {
+    { id = 'schedule', title = 'Графік відключень' },
+    { id = 'next', title = 'Коли наступне відключення' },
+  },
+}
+
+local URL = 'https://www.roe.vsei.ua/disconnections'
+local DAY = 24 * 60 -- хвилин
+local TURNS = { '1.1', '1.2', '2.1', '2.2', '3.1', '3.2', '4.1', '4.2', '5.1', '5.2', '6.1', '6.2' }
+
+---------------------------------------------------------------------------------------------------
+-- Сторінка сайту
+
+local function plain(html)
+  local text = html:gsub('<[^>]*>', ' ')
+  text = text:gsub('&nbsp;', ' '):gsub('&ndash;', '-'):gsub('&#8211;', '-')
+  text = text:gsub('\u{A0}', ' '):gsub('–', '-'):gsub('—', '-')
+  return (text:gsub('%s+', ' '):match('^ ?(.-) ?$'))
+end
+
+-- Повертає { updated, days = { { date, cells = { ['1.1'] = текст } } } }, або nil, якщо таблиці
+-- немає чи її будова інша. Стовпці шукаємо за підписами черг, а рядки за датами.
+local function parse(html)
+  local first = html:find('<table', 1, true)
+  local last = first and html:find('</table', first, true)
+  if not last then
+    return nil
+  end
+  local columns = nil
+  local days = {}
+  for tr in html:sub(first, last):gsub('<!%-%-.-%-%->', ''):gmatch('<tr.->(.-)</tr>') do
+    local cells = {}
+    for td in tr:gmatch('<t[dh].->(.-)</t[dh]>') do
+      cells[#cells + 1] = plain(td)
+    end
+    local date = cells[1] and cells[1]:match('^%d%d%.%d%d%.%d%d%d%d$')
+    if date and columns then
+      local day = { date = date, cells = {} }
+      for index, turn in pairs(columns) do
+        day.cells[turn] = cells[index]
+      end
+      days[#days + 1] = day
+    elseif not columns then
+      local found = {}
+      for index, text in ipairs(cells) do
+        if text:match('^%d%.%d$') then
+          found[index] = text
+        end
+      end
+      if next(found) then
+        columns = found
+      end
+    end
+  end
+  if #days == 0 then
+    return nil
+  end
+  return { updated = html:match('Оновлено:%s*(%d%d%.%d%d%.%d%d%d%d%s+%d%d:%d%d)'), days = days }
+end
+
+-- Відключення з тексту клітинки: список { from, to } у хвилинах від початку доби.
+local function ranges_of(cell)
+  local ranges = {}
+  for h1, m1, h2, m2 in cell:gmatch('(%d%d?)[:.](%d%d)%s*%-%s*(%d%d?)[:.](%d%d)') do
+    local from, to = h1 * 60 + m1, h2 * 60 + m2
+    if to <= from then
+      to = to + DAY -- через північ
+    end
+    ranges[#ranges + 1] = { from = math.tointeger(from), to = math.tointeger(to) }
+  end
+  table.sort(ranges, function(a, b)
+    return a.from < b.from
+  end)
+  return ranges
+end
+
+---------------------------------------------------------------------------------------------------
+-- Отримання графіка
+
+-- Повертає графік і попередження, якщо графік збережений. Без графіка повертає nil і помилку.
+local function load_schedule()
+  local ok, response = pcall(sf.fetch, URL, { timeout = 15000 })
+  local problem
+  if not ok then
+    problem = "Немає зв'язку із сайтом обленерго."
+  elseif not response.ok then
+    problem = 'Сайт обленерго повернув помилку ' .. response.status .. '.'
+  else
+    local schedule = parse(response.body)
+    if schedule then
+      sf.storage.set('schedule', schedule)
+      return schedule
+    end
+    problem = 'Не вдалося прочитати графік на сайті обленерго.'
+    sf.log.warn('The page has no schedule table in the expected form')
+  end
+  local saved = sf.storage.get('schedule')
+  if saved then
+    return saved, problem .. ' Збережений графік.'
+  end
+  return nil, problem
+end
+
+-- Скільки днів від сьогодні до дати: 0 сьогодні, 1 завтра, менше 0 минуло.
+local function days_from_today(date)
+  local day, month, year = date:match('(%d+)%.(%d+)%.(%d+)')
+  local now = os.date('*t')
+  local today = os.time({ year = now.year, month = now.month, day = now.day, hour = 12 })
+  local other = os.time({
+    year = math.tointeger(tonumber(year)),
+    month = math.tointeger(tonumber(month)),
+    day = math.tointeger(tonumber(day)),
+    hour = 12,
+  })
+  return math.floor(os.difftime(other, today) / 86400 + 0.5)
+end
+
+-- Дні графіка від сьогодні для черги: { offset, date, text, ranges }.
+local function upcoming(schedule, turn)
+  local days = {}
+  for _, day in ipairs(schedule.days) do
+    local offset = days_from_today(day.date)
+    local text = day.cells[turn]
+    if offset >= 0 and text then
+      days[#days + 1] = { offset = offset, date = day.date, text = text, ranges = ranges_of(text) }
+    end
+  end
+  table.sort(days, function(a, b)
+    return a.offset < b.offset
+  end)
+  return days
+end
+
+---------------------------------------------------------------------------------------------------
+-- Мовлення
+
+local function clock(minutes)
+  local rest = minutes % DAY
+  -- Кінець доби обленерго пише як 24:00.
+  if rest == 0 and minutes > 0 then
+    return '24:00'
+  end
+  return string.format('%02d:%02d', rest // 60, rest % 60)
+end
+
+local function count(number, one, few, many)
+  local form = many
+  if number % 10 == 1 and number % 100 ~= 11 then
+    form = one
+  elseif number % 10 >= 2 and number % 10 <= 4 and (number % 100 < 12 or number % 100 > 14) then
+    form = few
+  end
+  return number .. ' ' .. form
+end
+
+local function duration(minutes)
+  local parts = {}
+  if minutes >= 60 then
+    parts[1] = count(minutes // 60, 'годину', 'години', 'годин')
+  end
+  if minutes % 60 > 0 then
+    parts[#parts + 1] = count(minutes % 60, 'хвилину', 'хвилини', 'хвилин')
+  end
+  return table.concat(parts, ' ')
+end
+
+local function day_name(day)
+  return day.offset == 0 and 'Сьогодні' or day.offset == 1 and 'Завтра' or day.date
+end
+
+local function minutes_now()
+  local now = os.date('*t')
+  return now.hour * 60 + now.min
+end
+
+-- Що сказати про день, у клітинці якого немає годин.
+local function without_hours(day)
+  if day.text == '' then
+    return day_name(day) .. ': відключень у графіку немає'
+  elseif day.text:find('чікується', 1, true) then
+    return day_name(day) .. ': графік ще очікується'
+  end
+  return day_name(day) .. ': ' .. day.text
+end
+
+local function say_day(day)
+  if #day.ranges == 0 then
+    sf.speak(without_hours(day))
+    return
+  end
+  local skip = day.offset == 0 and sf.settings.get('skipPast')
+  local parts = {}
+  for _, range in ipairs(day.ranges) do
+    if not skip or range.to > minutes_now() then
+      parts[#parts + 1] = 'з ' .. clock(range.from) .. ' до ' .. clock(range.to)
+    end
+  end
+  if #parts == 0 then
+    sf.speak(day_name(day) .. ': усі відключення за графіком уже минули')
+  else
+    sf.speak(day_name(day) .. ': ' .. table.concat(parts, ', '))
+  end
+end
+
+-- Повертає чергу з налаштувань. Якщо її ще немає, показує список і запам'ятовує вибір.
+local function get_turn()
+  local turn = sf.settings.get('turn')
+  if turn and turn ~= 'none' then
+    return turn
+  end
+  local ok, chosen = pcall(sf.ui.choose, 'Виберіть свою чергу', TURNS)
+  if not ok then
+    -- Наприклад, користувач вимкнув скрипту дозвіл показувати вікна.
+    sf.log.warn(tostring(chosen))
+    sf.speak('Виберіть свою чергу в налаштуваннях скрипту')
+    return nil
+  end
+  if not chosen then
+    sf.speak('Чергу не вибрано')
+    return nil
+  end
+  sf.settings.set('turn', chosen)
+  -- Дає SandFly озвучити повернення до екрана, щоб воно не перебило графік.
+  sf.sleep(500)
+  return chosen
+end
+
+-- Готує дані для команди. Про помилки каже сама й тоді повертає nil.
+local function prepare()
+  local turn = get_turn()
+  if not turn then
+    return nil
+  end
+  local schedule, warning = load_schedule()
+  if warning then
+    sf.speak(warning)
+  end
+  if not schedule then
+    return nil
+  end
+  local days = upcoming(schedule, turn)
+  local updated = schedule.updated or 'невідомо'
+  if #days == 0 or days[1].offset > 0 then
+    sf.speak('Графіка на сьогодні немає. Останнє оновлення: ' .. updated)
+  end
+  return days, turn, updated
+end
+
+sf.onCommand('schedule', function()
+  local days, turn, updated = prepare()
+  if not days or #days == 0 then
+    return
+  end
+  for _, day in ipairs(days) do
+    say_day(day)
+  end
+  sf.speak('Черга ' .. turn .. '. Станом на ' .. updated)
+end)
+
+sf.onCommand('next', function()
+  local days = prepare()
+  if not days or #days == 0 then
+    return
+  end
+
+  -- Відключення всіх днів на одній шкалі від початку сьогодні; суміжні об'єднано.
+  local outages = {}
+  for _, day in ipairs(days) do
+    for _, range in ipairs(day.ranges) do
+      local from, to = range.from + day.offset * DAY, range.to + day.offset * DAY
+      local last = outages[#outages]
+      if last and from <= last.to then
+        last.to = math.max(last.to, to)
+      else
+        outages[#outages + 1] = { from = from, to = to }
+      end
+    end
+  end
+
+  local now = minutes_now()
+  local function at(minutes)
+    local offset = minutes // DAY
+    if minutes % DAY == 0 then
+      -- Північ належить попередній добі: «о 24:00».
+      offset = math.max(offset - 1, 0)
+    end
+    local name = offset == 1 and 'завтра ' or offset > 1 and ('через ' .. count(offset, 'день', 'дні', 'днів') .. ' ') or ''
+    return name .. 'о ' .. clock(minutes)
+  end
+
+  for _, outage in ipairs(outages) do
+    if outage.from <= now and now < outage.to then
+      sf.speak('Зараз відключення за графіком. Увімкнення ' .. at(outage.to) .. ', через ' .. duration(outage.to - now))
+      return
+    elseif outage.from > now then
+      sf.speak('Відключення ' .. at(outage.from) .. ', через ' .. duration(outage.from - now))
+      return
+    end
+  end
+
+  for _, day in ipairs(days) do
+    if #day.ranges > 0 then
+      sf.speak(day_name(day) .. ': відключень за графіком більше немає')
+    else
+      sf.speak(without_hours(day))
+    end
+  end
+end)
