@@ -17,7 +17,7 @@
 local manifest = {
   id = 'axygen.weather',
   name = 'Погода',
-  version = '2026.12.23',
+  version = '2026.12.23.1',
   author = 'Ruslan Iskov',
   description = 'Каже поточну погоду у вибраному місті. Дані OpenWeatherMap; потрібен власний ключ доступу.',
   homepage = 'https://github.com/ruslan-rv-ua/axygen-sandfly/blob/main/scripts/weather.md',
@@ -36,7 +36,8 @@ local manifest = {
       default = 'Здолбунів',
     },
     {
-      key = 'apiKey',
+      -- У назві має бути api_key: лише такі поля SandFly не записує у файл експорту налаштувань.
+      key = 'api_key',
       type = 'text',
       title = 'Ключ OpenWeatherMap',
       summary = 'Ключ доступу (API key) з облікового запису на openweathermap.org.',
@@ -79,7 +80,7 @@ end
 
 local function say_weather()
   local city = trim(sf.settings.get('city'))
-  local key = trim(sf.settings.get('apiKey'))
+  local key = trim(sf.settings.get('api_key'))
   if city == '' then
     sf.speak('Вкажіть місто в налаштуваннях скрипту')
     return

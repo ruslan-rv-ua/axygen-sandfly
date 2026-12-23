@@ -17,7 +17,7 @@
 local manifest = {
   id = 'axygen.dictation',
   name = 'Диктант',
-  version = '2026.12.23',
+  version = '2026.12.23.1',
   author = 'Ruslan Iskov',
   description = 'Голосове введення тексту зі словами-знаками: крапка, кома, абзац тощо. «Диктант» на початку фрази стирає старий текст, «видали останнє» стирає останнє слово.',
   homepage = 'https://github.com/ruslan-rv-ua/axygen-sandfly/blob/main/scripts/dictation.md',
@@ -246,13 +246,29 @@ local ERRORS = {
 
 local session = nil -- поточний сеанс; повторна команда зупиняє запис
 
+-- Служба SandFly потрібна як контекст Android. Під цією назвою її запускає сам Android, і вона
+-- однакова у 0.8.0 та новіших версіях. Клас SandFlyService не підходить: у 0.8.0 його ще немає.
+local function get_service()
+  local ok, service = pcall(function()
+    return java.import('com.google.android.marvin.talkback.TalkBackService'):getInstance()
+  end)
+  if ok and service then
+    return service
+  end
+  sf.log.error('SandFly service: ' .. tostring(service))
+  return nil
+end
+
 -- Чекає на розпізнаний текст. Повертає текст, або nil і повідомлення про помилку.
 local function listen()
+  local service = get_service()
+  if not service then
+    return nil, 'Диктант не підтримує цієї версії SandFly'
+  end
   local SpeechRecognizer = java.import('android.speech.SpeechRecognizer')
   local Intent = java.import('android.content.Intent')
   local Handler = java.import('android.os.Handler')
   local Looper = java.import('android.os.Looper')
-  local service = java.import('io.github.aaron_gh.sandfly.screenreader.SandFlyService'):getInstance()
   local handler = java.new(Handler, Looper:getMainLooper())
   local language = trim(sf.settings.get('language') or '')
 

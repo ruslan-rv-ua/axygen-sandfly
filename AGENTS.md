@@ -103,7 +103,7 @@ https://github.com/aaron-gh/SandFly
 | `AlertDialog` зі списком | `sf.ui.choose(title, choices)`, дозвіл `dialogs` |
 | Файл налаштувань через `io.open` | `settings` у маніфесті та `sf.settings.get`; для інших даних `sf.storage` |
 | `import "android..."` | `java.import('android...')`, дозвіл `java`; методи викликають через двокрапку: `intent:putExtra(...)` |
-| `this`, `service` як контекст Android | `java.import('io.github.aaron_gh.sandfly.screenreader.SandFlyService'):getInstance()` |
+| `this`, `service` як контекст Android | `java.import('com.google.android.marvin.talkback.TalkBackService'):getInstance()`; ця назва однакова у 0.8.0 та новіших версіях, а класу `SandFlyService` у 0.8.0 ще немає |
 
 На що зважати:
 
@@ -125,6 +125,8 @@ https://github.com/aaron-gh/SandFly
 ## Особисті дані
 
 Репозиторій бачать усі. Не додавайте ключів доступу, паролів, номерів телефону, адрес пошти й резервних копій налаштувань. Те, що в кожного своє, наприклад ключ OpenWeatherMap, користувач вводить у налаштуваннях скрипту.
+
+Якщо це ключ, пароль чи інший секрет, його назва (`key` у `settings` або ключ у `sf.storage`) має містити `api_key`, наприклад `api_key` чи `pin_api_key`. Лише за цим SandFly впізнає секрет і не записує його у файл експорту налаштувань.
 
 ## Перевірка
 

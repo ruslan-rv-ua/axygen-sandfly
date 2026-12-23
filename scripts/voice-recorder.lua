@@ -17,7 +17,7 @@
 local manifest = {
   id = 'axygen.voice-recorder',
   name = 'Диктофон',
-  version = '2026.12.23',
+  version = '2026.12.23.1',
   author = 'Ruslan Iskov',
   description = 'Записує звук із мікрофона. Перший жест починає запис, другий зупиняє. Про початок, кінець і помилки повідомляє вібрацією або звуком, а за бажанням і голосом.',
   homepage = 'https://github.com/ruslan-rv-ua/axygen-sandfly/blob/main/scripts/voice-recorder.md',
@@ -209,8 +209,13 @@ end
 ---------------------------------------------------------------------------------------------------
 -- Android
 
+-- Служба SandFly потрібна як контекст Android. Під цією назвою її запускає сам Android, і вона
+-- однакова у 0.8.0 та новіших версіях. Клас SandFlyService не підходить: у 0.8.0 його ще немає.
 local function get_service()
-  return java.import('io.github.aaron_gh.sandfly.screenreader.SandFlyService'):getInstance()
+  local ok, service = try('SandFly service', function()
+    return java.import('com.google.android.marvin.talkback.TalkBackService'):getInstance()
+  end)
+  return ok and service or nil
 end
 
 local function sdk()
@@ -271,6 +276,10 @@ end
 
 local function start()
   local service = get_service()
+  if not service then
+    finish('failure', 'Диктофон не підтримує цієї версії SandFly')
+    return
+  end
   if sdk() < 29 then
     finish('failure', 'Для запису потрібен Android 10 або новіший')
     return
