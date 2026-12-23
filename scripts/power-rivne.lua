@@ -17,7 +17,7 @@
 local manifest = {
   id = 'axygen.power-rivne',
   name = 'Світло Рівне',
-  version = '2026.12.23',
+  version = '2026.12.23.1',
   author = 'Ruslan Iskov',
   description = 'Графік відключень електроенергії в Рівному та області за даними Рівнеобленерго.',
   homepage = 'https://github.com/ruslan-rv-ua/axygen-sandfly/blob/main/scripts/power-rivne.md',
@@ -124,12 +124,24 @@ end
 ---------------------------------------------------------------------------------------------------
 -- Отримання графіка
 
+-- Записує причину помилки з'єднання в журнал і повертає, що сказати користувачеві.
+local function connection_problem(err)
+  local reason = tostring(err)
+  local info = sf.device.info()
+  sf.log.warn('Android ' .. tostring(info.androidVersion) .. ': ' .. reason)
+  -- Так Android пише, коли не знає центру, який видав сертифікат сайту.
+  if reason:find('Trust anchor', 1, true) then
+    return 'Телефон не довіряє сертифікату сайту обленерго.'
+  end
+  return "Немає зв'язку із сайтом обленерго."
+end
+
 -- Повертає графік і попередження, якщо графік збережений. Без графіка повертає nil і помилку.
 local function load_schedule()
   local ok, response = pcall(sf.fetch, URL, { timeout = 15000 })
   local problem
   if not ok then
-    problem = "Немає зв'язку із сайтом обленерго."
+    problem = connection_problem(response)
   elseif not response.ok then
     problem = 'Сайт обленерго повернув помилку ' .. response.status .. '.'
   else
