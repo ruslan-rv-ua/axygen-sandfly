@@ -17,7 +17,7 @@
 local manifest = {
   id = 'axygen.voice-recorder',
   name = 'Диктофон',
-  version = '1.0',
+  version = '2026.12.23',
   author = 'Ruslan Iskov',
   description = 'Записує звук із мікрофона. Перший жест починає запис, другий зупиняє. Про початок, кінець і помилки повідомляє вібрацією або звуком, а за бажанням і голосом.',
   homepage = 'https://github.com/ruslan-rv-ua/axygen-sandfly/blob/main/scripts/voice-recorder.md',

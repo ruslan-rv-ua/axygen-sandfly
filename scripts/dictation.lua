@@ -17,7 +17,7 @@
 local manifest = {
   id = 'axygen.dictation',
   name = 'Диктант',
-  version = '1.0',
+  version = '2026.12.23',
   author = 'Ruslan Iskov',
   description = 'Голосове введення тексту зі словами-знаками: крапка, кома, абзац тощо. «Диктант» на початку фрази стирає старий текст, «видали останнє» стирає останнє слово.',
   homepage = 'https://github.com/ruslan-rv-ua/axygen-sandfly/blob/main/scripts/dictation.md',

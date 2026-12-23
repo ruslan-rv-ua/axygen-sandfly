@@ -17,7 +17,7 @@
 local manifest = {
   id = 'axygen.weather',
   name = 'Погода',
-  version = '1.0',
+  version = '2026.12.23',
   author = 'Ruslan Iskov',
   description = 'Каже поточну погоду у вибраному місті. Дані OpenWeatherMap; потрібен власний ключ доступу.',
   homepage = 'https://github.com/ruslan-rv-ua/axygen-sandfly/blob/main/scripts/weather.md',

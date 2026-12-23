@@ -17,7 +17,7 @@
 local manifest = {
   id = 'axygen.time-and-date',
   name = 'Час',
-  version = '1.0',
+  version = '2026.12.23',
   author = 'Ruslan Iskov',
   description = 'Каже час, заряд батареї, день тижня і дату.',
   homepage = 'https://github.com/ruslan-rv-ua/axygen-sandfly/blob/main/scripts/time-and-date.md',
