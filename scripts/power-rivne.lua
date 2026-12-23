@@ -17,7 +17,7 @@
 local manifest = {
   id = 'axygen.power-rivne',
   name = 'Світло Рівне',
-  version = '2026.12.23.1',
+  version = '2026.12.23.2',
   author = 'Ruslan Iskov',
   description = 'Графік відключень електроенергії в Рівному та області за даними Рівнеобленерго.',
   homepage = 'https://github.com/ruslan-rv-ua/axygen-sandfly/blob/main/scripts/power-rivne.md',
@@ -26,7 +26,8 @@ local manifest = {
   -- Скрипт завантажується лише на час виконання команди.
   onDemand = true,
   -- network: sf.fetch. speech: sf.speak. dialogs: список черг, якщо чергу ще не вибрано.
-  permissions = { 'network', 'speech', 'dialogs' },
+  -- java: відкрити сайт обленерго на старіших Android, які не знають центру, що видав його сертифікат.
+  permissions = { 'network', 'speech', 'dialogs', 'java' },
   settings = {
     {
       key = 'turn',
@@ -129,16 +130,52 @@ local function connection_problem(err)
   local reason = tostring(err)
   local info = sf.device.info()
   sf.log.warn('Android ' .. tostring(info.androidVersion) .. ': ' .. reason)
-  -- Так Android пише, коли не знає центру, який видав сертифікат сайту.
+  -- Ця помилка доходить сюди, лише коли користувач вимкнув скрипту дозвіл java.
   if reason:find('Trust anchor', 1, true) then
-    return 'Телефон не довіряє сертифікату сайту обленерго.'
+    return 'Щоб відкрити сайт обленерго на цьому телефоні, увімкніть скрипту дозвіл java.'
   end
   return "Немає зв'язку із сайтом обленерго."
 end
 
+-- Відкриває сторінку засобами Android без перевірки, хто видав сертифікат. sf.fetch так не вміє.
+-- Вимкнено перевірку лише для цього з'єднання. Скрипт нічого не надсилає, тільки читає графік.
+local function fetch_unverified()
+  local URLClass = java.import('java.net.URL')
+  local factory = java.import('android.net.SSLCertificateSocketFactory'):getInsecure(15000, nil)
+  local connection = java.new(URLClass, URL):openConnection()
+  connection:setSSLSocketFactory(factory)
+  connection:setConnectTimeout(15000)
+  connection:setReadTimeout(15000)
+  local ok, result = pcall(function()
+    local status = connection:getResponseCode()
+    if status ~= 200 then
+      return { ok = false, status = status }
+    end
+    -- Scanner із таким роздільником віддає всю сторінку одним рядком.
+    local scanner = java.new(java.import('java.util.Scanner'), connection:getInputStream(), 'UTF-8')
+    scanner:useDelimiter('\\A')
+    return { ok = true, status = status, body = scanner:hasNext() and tostring(scanner:next()) or '' }
+  end)
+  connection:disconnect()
+  if not ok then
+    error(result, 0)
+  end
+  return result
+end
+
+-- Завантажує сторінку обленерго. Повертає те саме, що pcall(sf.fetch, ...).
+local function fetch_page()
+  local ok, response = pcall(sf.fetch, URL, { timeout = 15000 })
+  -- Так Android пише, коли не знає центру, який видав сертифікат сайту.
+  if ok or not java or not tostring(response):find('Trust anchor', 1, true) then
+    return ok, response
+  end
+  return pcall(fetch_unverified)
+end
+
 -- Повертає графік і попередження, якщо графік збережений. Без графіка повертає nil і помилку.
 local function load_schedule()
-  local ok, response = pcall(sf.fetch, URL, { timeout = 15000 })
+  local ok, response = fetch_page()
   local problem
   if not ok then
     problem = connection_problem(response)
