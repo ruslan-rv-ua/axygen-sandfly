@@ -17,7 +17,7 @@
 local manifest = {
   id = 'axygen.power-rivne',
   name = 'Світло Рівне',
-  version = '2026.12.23.3',
+  version = '2026.12.23.4',
   author = 'Ruslan Iskov',
   description = 'Графік відключень електроенергії в Рівному та області за даними Рівнеобленерго.',
   homepage = 'https://github.com/ruslan-rv-ua/axygen-sandfly/blob/main/scripts/power-rivne.md',
@@ -163,27 +163,16 @@ local function fetch_unverified()
     end
     local stream = java.new(java.import('java.io.InputStreamReader'), connection:getInputStream(), 'UTF-8')
     local reader = java.new(java.import('java.io.BufferedReader'), stream)
-    -- Потрібна лише частина сторінки: від таблиці до часу оновлення під нею.
-    local lines, count, inside = {}, 0, false
-    while true do
-      local line = reader:readLine()
-      if not line then
-        break
-      end
-      line = tostring(line)
-      count = count + 1
-      inside = inside or line:find('<table', 1, true) ~= nil
-      if inside then
-        lines[#lines + 1] = line
-        if line:find('Оновлено:', 1, true) then
-          break
-        end
-      end
-      if count % 100 == 0 then
+    local lines = {}
+    local line = reader:readLine()
+    while line do
+      lines[#lines + 1] = tostring(line)
+      if #lines % 100 == 0 then
         sf.sleep(10)
       end
+      line = reader:readLine()
     end
-    log('Прочитано рядків: ' .. count .. ', з них із графіком: ' .. #lines)
+    log('Прочитано рядків: ' .. #lines)
     sf.sleep(10)
     return { ok = true, status = status, body = table.concat(lines, '\n') }
   end)
