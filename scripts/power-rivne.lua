@@ -17,7 +17,7 @@
 local manifest = {
   id = 'axygen.power-rivne',
   name = 'Світло Рівне',
-  version = '2026.12.23.4',
+  version = '2026.12.23.5',
   author = 'Ruslan Iskov',
   description = 'Графік відключень електроенергії в Рівному та області за даними Рівнеобленерго.',
   homepage = 'https://github.com/ruslan-rv-ua/axygen-sandfly/blob/main/scripts/power-rivne.md',
@@ -25,7 +25,7 @@ local manifest = {
   testedApiVersion = 8,
   -- Скрипт завантажується лише на час виконання команди.
   onDemand = true,
-  -- network: sf.fetch. speech: sf.speak. dialogs: список черг, якщо чергу ще не вибрано.
+  -- network: sf.fetch. speech: sf.speak. dialogs: вікно з результатом і список черг.
   -- java: відкрити сайт обленерго на старіших Android, які не знають центру, що видав його сертифікат.
   permissions = { 'network', 'speech', 'dialogs', 'java' },
   settings = {
@@ -260,7 +260,7 @@ local function upcoming(schedule, turn)
 end
 
 ---------------------------------------------------------------------------------------------------
--- Мовлення
+-- Текст для користувача
 
 local function clock(minutes)
   local rest = minutes % DAY
@@ -311,10 +311,9 @@ local function without_hours(day)
   return day_name(day) .. ': ' .. day.text
 end
 
-local function say_day(day)
+local function day_text(day)
   if #day.ranges == 0 then
-    sf.speak(without_hours(day))
-    return
+    return without_hours(day)
   end
   local skip = day.offset == 0 and sf.settings.get('skipPast')
   local parts = {}
@@ -324,13 +323,24 @@ local function say_day(day)
     end
   end
   if #parts == 0 then
-    sf.speak(day_name(day) .. ': усі відключення за графіком уже минули')
-  else
-    sf.speak(day_name(day) .. ': ' .. table.concat(parts, ', '))
+    return day_name(day) .. ': усі відключення за графіком уже минули'
+  end
+  return day_name(day) .. ': ' .. table.concat(parts, ', ')
+end
+
+-- Показує рядки у вікні, де їх можна перечитувати, доки користувач його не закриє.
+local function show(title, lines)
+  local text = table.concat(lines, '\n')
+  local ok, err = pcall(sf.ui.text, title, text)
+  if not ok then
+    -- Наприклад, користувач вимкнув скрипту дозвіл показувати вікна.
+    sf.log.warn('Вікно не відкрилося: ' .. tostring(err))
+    sf.speak(text)
   end
 end
 
 -- Повертає чергу з налаштувань. Якщо її ще немає, показує список і запам'ятовує вибір.
+-- Без черги повертає nil і пояснення.
 local function get_turn()
   local turn = sf.settings.get('turn')
   if turn and turn ~= 'none' then
@@ -340,30 +350,29 @@ local function get_turn()
   if not ok then
     -- Наприклад, користувач вимкнув скрипту дозвіл показувати вікна.
     sf.log.warn(tostring(chosen))
-    sf.speak('Виберіть свою чергу в налаштуваннях скрипту')
-    return nil
+    return nil, 'Виберіть свою чергу в налаштуваннях скрипту'
   end
   if not chosen then
-    sf.speak('Чергу не вибрано')
-    return nil
+    return nil, 'Чергу не вибрано'
   end
   sf.settings.set('turn', chosen)
-  -- Дає SandFly озвучити повернення до екрана, щоб воно не перебило графік.
+  -- Дає SandFly озвучити повернення до екрана, щоб воно не перебило скрипт.
   sf.sleep(500)
   return chosen
 end
 
--- Готує дані для команди. Про помилки каже сама й тоді повертає nil.
-local function prepare()
+-- Готує дані для команди. Попередження й помилки додає до lines. Без графіка повертає nil.
+local function prepare(lines)
   sf.log.info('Команду запущено')
-  local turn = get_turn()
+  local turn, reason = get_turn()
   if not turn then
+    lines[#lines + 1] = reason
     return nil
   end
   sf.log.info('Черга ' .. turn .. ', звертаюся до сайту обленерго')
   local schedule, warning = load_schedule()
   if warning then
-    sf.speak(warning)
+    lines[#lines + 1] = warning
   end
   if not schedule then
     return nil
@@ -371,24 +380,33 @@ local function prepare()
   local days = upcoming(schedule, turn)
   local updated = schedule.updated or 'невідомо'
   if #days == 0 or days[1].offset > 0 then
-    sf.speak('Графіка на сьогодні немає. Останнє оновлення: ' .. updated)
+    lines[#lines + 1] = 'Графіка на сьогодні немає. Останнє оновлення: ' .. updated
   end
   return days, turn, updated
 end
 
-sf.onCommand('schedule', function()
-  local days, turn, updated = prepare()
+-- Реєструє команду: fn складає рядки результату, а вікно показує їх усі разом.
+local function on_command(id, title, fn)
+  sf.onCommand(id, function()
+    local lines = {}
+    fn(lines)
+    show(title, lines)
+  end)
+end
+
+on_command('schedule', 'Графік відключень', function(lines)
+  local days, turn, updated = prepare(lines)
   if not days or #days == 0 then
     return
   end
   for _, day in ipairs(days) do
-    say_day(day)
+    lines[#lines + 1] = day_text(day)
   end
-  sf.speak('Черга ' .. turn .. '. Станом на ' .. updated)
+  lines[#lines + 1] = 'Черга ' .. turn .. '. Станом на ' .. updated
 end)
 
-sf.onCommand('next', function()
-  local days = prepare()
+on_command('next', 'Наступне відключення', function(lines)
+  local days = prepare(lines)
   if not days or #days == 0 then
     return
   end
@@ -420,19 +438,19 @@ sf.onCommand('next', function()
 
   for _, outage in ipairs(outages) do
     if outage.from <= now and now < outage.to then
-      sf.speak('Зараз відключення за графіком. Увімкнення ' .. at(outage.to) .. ', через ' .. duration(outage.to - now))
+      lines[#lines + 1] = 'Зараз відключення за графіком. Увімкнення ' .. at(outage.to) .. ', через ' .. duration(outage.to - now)
       return
     elseif outage.from > now then
-      sf.speak('Відключення ' .. at(outage.from) .. ', через ' .. duration(outage.from - now))
+      lines[#lines + 1] = 'Відключення ' .. at(outage.from) .. ', через ' .. duration(outage.from - now)
       return
     end
   end
 
   for _, day in ipairs(days) do
     if #day.ranges > 0 then
-      sf.speak(day_name(day) .. ': відключень за графіком більше немає')
+      lines[#lines + 1] = day_name(day) .. ': відключень за графіком більше немає'
     else
-      sf.speak(without_hours(day))
+      lines[#lines + 1] = without_hours(day)
     end
   end
 end)
