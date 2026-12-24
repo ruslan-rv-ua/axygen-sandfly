@@ -17,17 +17,18 @@
 local manifest = {
   id = 'axygen.settings-assistant',
   name = 'Помічник налаштувань',
-  version = '2026.12.24',
+  version = '2026.12.24.1',
   author = 'Ruslan Iskov',
-  description = 'Відповідає на питання про налаштування, жести й команди SandFly за допомогою ШІ. Нічого не змінює. Потрібен власний ключ Claude або Gemini.',
+  description = 'Відповідає на питання про налаштування, жести й команди SandFly за допомогою ШІ. Нічого не змінює. Потрібні власний ключ Claude або Gemini і збірка SandFly 5164 або новіша.',
   homepage = 'https://github.com/ruslan-rv-ua/axygen-sandfly/blob/main/scripts/settings-assistant.md',
   minApiVersion = 6,
   testedApiVersion = 10,
   -- Скрипт завантажений, лише доки відкрите його вікно.
   onDemand = true,
   -- speech: говорити. dialogs: вікно з питанням і відповіддю. network: запити до Claude або Gemini.
+  -- clipboard: кнопка, яка копіює питання й відповідь.
   -- java: прочитати налаштування SandFly. У sf цього немає.
-  permissions = { 'speech', 'dialogs', 'network', 'java' },
+  permissions = { 'speech', 'dialogs', 'network', 'clipboard', 'java' },
   settings = {
     {
       key = 'provider',
@@ -94,8 +95,6 @@ local REQUEST_WAIT_MS = 60000 -- довше чекати на відповідь
 local ANSWER_WAIT_MS = 240000 -- на одне питання разом з усіма запитами
 local REMIND_MS = 15000
 
-local ATTEMPTS = 3
-local MAX_RETRY_S = 20
 local MAX_ROUNDS = 10 -- скільки разів ШІ може звернутися до налаштувань, відповідаючи на одне питання
 local MAX_TOKENS = 16000
 local EFFORT = 'medium'
@@ -216,6 +215,10 @@ local function open_sandfly()
   if not java then
     fail('Скрипту бракує дозволу java. Увімкніть його в SandFly: Скрипти, Помічник налаштувань.')
   end
+  local function wrong_build(err)
+    sf.log.error(tostring(err))
+    fail('Помічник не працює з цією збіркою SandFly. Йому потрібна збірка 5164 або новіша. Якщо у вас саме така, оновіть скрипт.')
+  end
   local ok, sandfly = pcall(function()
     return {
       service = java.import('com.google.android.marvin.talkback.TalkBackService'):getInstance(),
@@ -226,11 +229,15 @@ local function open_sandfly()
     }
   end)
   if not ok then
-    sf.log.error(tostring(sandfly))
-    fail('Помічник не працює з цією версією SandFly. Йому потрібна версія, новіша за 0.8.0. Якщо у вас саме така, оновіть скрипт.')
+    wrong_build(sandfly)
   end
   if not sandfly.service then
     fail('SandFly ще не готовий. Спробуйте ще раз за кілька секунд.')
+  end
+  -- З усього потрібного ця функція з'явилася в SandFly останньою: 23 грудня 2026 року.
+  local found, err = pcall(function() return sandfly.commands:offeredValues(sandfly.service) end)
+  if not found then
+    wrong_build(err)
   end
   return sandfly
 end
@@ -996,8 +1003,6 @@ end
 ---------------------------------------------------------------------------------------------------
 -- Розмова
 
-local BUSY = { [429] = true, [500] = true, [502] = true, [503] = true, [504] = true, [529] = true }
-
 -- Причини, з яких Gemini відмовляється відповідати.
 local REFUSALS = { safety = true, recitation = true, language = true, prohibited_content = true, spii = true,
   blocklist = true, content_blocked = true }
@@ -1030,26 +1035,16 @@ local function describe_error(chat, status, code, message)
     return 'Вичерпано місячний ліміт витрат ' .. name .. '. Перевірте його на сайті platform.claude.com.'
   elseif status == 429 then
     return 'Забагато запитів до ' .. name .. ' за короткий час. Спробуйте за кілька хвилин.'
+  elseif status == 503 or status == 529 then
+    return name .. ' зараз перевантажений. Зачекайте трохи й натисніть «Запитати» ще раз.'
   elseif status >= 500 then
-    return name .. ' зараз перевантажений або не працює. Спробуйте пізніше.'
+    return 'На сервері ' .. name .. ' сталася помилка. Натисніть «Запитати» ще раз.'
   end
   return name .. ' не прийняв запиту.' .. (message ~= '' and ' Його пояснення: ' .. shorten(message, 300) or '')
 end
 
--- Скільки мілісекунд почекати перед новою спробою, або nil, якщо пробувати ще немає сенсу.
-local function retry_delay(response, code, attempt)
-  if not BUSY[response.status] or attempt == ATTEMPTS or response.headers['x-should-retry'] == 'false'
-    or code == 'quota_exceeded' or code == 'enforced_spend_limit_reached' then
-    return nil
-  end
-  local asked = tonumber(response.headers['retry-after']) or 0
-  if asked > MAX_RETRY_S then
-    return nil
-  end
-  return math.floor(math.max(asked, attempt * 2) * 1000)
-end
-
 -- Надсилає розмову. Повертає прочитану відповідь або nil, якщо вона вже не потрібна.
+-- Невдалого запиту сам не повторює: каже причину, а повторювати чи ні, вирішує користувач.
 local function send(chat, is_needed)
   local service = chat.service
   local headers = service.headers(chat)
@@ -1060,48 +1055,38 @@ local function send(chat, is_needed)
     fail('Розмова завелика. Закрийте вікно й відкрийте помічника знову.')
   end
 
-  for attempt = 1, ATTEMPTS do
-    local started = sf.clock()
-    local ok, response = pcall(sf.fetch, service.url,
-      { method = 'POST', headers = headers, body = body, timeout = REQUEST_WAIT_MS })
-    local spent = sf.clock() - started
-    if not is_needed() then
-      return nil
+  local started = sf.clock()
+  local ok, response = pcall(sf.fetch, service.url,
+    { method = 'POST', headers = headers, body = body, timeout = REQUEST_WAIT_MS })
+  local spent = sf.clock() - started
+  if not is_needed() then
+    return nil
+  end
+  if not ok then
+    if not tostring(response):find('Network error', 1, true) then
+      error(response, 0)
     end
-    if not ok then
-      if not tostring(response):find('Network error', 1, true) then
-        error(response, 0)
-      end
-      sf.log.error(tostring(response))
-      if spent >= REQUEST_WAIT_MS * 0.9 then
-        fail(service.name .. ' не відповів за хвилину. Спробуйте ще раз або виберіть швидшу модель.')
-      end
-      fail('Немає зв\'язку з ' .. service.name .. '. Перевірте інтернет і спробуйте ще раз.')
+    sf.log.error(tostring(response))
+    if spent >= REQUEST_WAIT_MS * 0.9 then
+      fail(service.name .. ' не відповів за хвилину. Спробуйте ще раз або виберіть швидшу модель.')
     end
+    fail('Немає зв\'язку з ' .. service.name .. '. Перевірте інтернет і спробуйте ще раз.')
+  end
 
-    if response.ok then
-      local decoded, data = pcall(json.decode, response.body)
-      if not decoded or type(data) ~= 'table' then
-        sf.log.error('Незрозуміла відповідь: ' .. tostring(data))
-        fail(service.name .. ' надіслав незрозумілу відповідь. Спробуйте ще раз.')
-      end
-      local usage = service.usage(data)
-      sf.log.info(string.format('%s: відповідь за %.1f с. Токени: нові %d, з кешу %d, відповідь %d',
-        chat.model, spent / 1000, usage.new, usage.cached, usage.answer))
-      return service.read(response.body, data)
-    end
-
+  if not response.ok then
     local code, message = read_error(response)
     sf.log.warn(string.format('%s: код %d, %s. %s', chat.model, response.status, code, shorten(message, 500)))
-    local delay = retry_delay(response, code, attempt)
-    if not delay then
-      fail(describe_error(chat, response.status, code, message))
-    end
-    sf.sleep(delay)
-    if not is_needed() then
-      return nil
-    end
+    fail(describe_error(chat, response.status, code, message))
   end
+  local decoded, data = pcall(json.decode, response.body)
+  if not decoded or type(data) ~= 'table' then
+    sf.log.error('Незрозуміла відповідь: ' .. tostring(data))
+    fail(service.name .. ' надіслав незрозумілу відповідь. Спробуйте ще раз.')
+  end
+  local usage = service.usage(data)
+  sf.log.info(string.format('%s: відповідь за %.1f с. Токени: нові %d, з кешу %d, відповідь %d',
+    chat.model, spent / 1000, usage.new, usage.cached, usage.answer))
+  return service.read(response.body, data)
 end
 
 -- Ставить питання і повертає відповідь, або nil, якщо вона вже не потрібна.
@@ -1186,6 +1171,11 @@ local function show_missing_key(name)
   sf.ui.window({ title = 'Потрібен ключ', items = items })
 end
 
+local function copy(text)
+  local ok, err = pcall(sf.clipboard.set, text)
+  sf.speak(ok and 'Скопійовано' or explain(err), { interrupt = true })
+end
+
 local opened -- вікно, відкрите останнім
 
 local function open_window(service, key, model)
@@ -1214,24 +1204,31 @@ local function open_window(service, key, model)
     shown = {}
   end
 
+  -- Попередня відповідь лишається у вікні, доки не надійде ця: якщо запит не вдасться, вона не зникне.
   local function show_answer(question, text, cut)
     form:set('status', { visible = false })
+    clear_answer()
     local last = 'status'
-    local function add(kind, label)
-      last = form:add({ type = kind, id = 'answer' .. #shown + 1, label = label }, { after = last })
+    local function add(item)
+      item.id = 'answer' .. #shown + 1
+      last = form:add(item, { after = last })
       shown[#shown + 1] = last
       return last
     end
-    add('label', 'Ви запитали: ' .. question)
-    add('heading', 'Відповідь')
+    local lines = to_lines(text)
+    if cut then
+      lines[#lines + 1] = 'Відповідь обірвано: вона задовга.'
+    end
+    add({ type = 'label', label = 'Ви запитали: ' .. question })
+    add({ type = 'heading', label = 'Відповідь' })
     local first
-    for _, line in ipairs(to_lines(text)) do
-      local id = add('label', line)
+    for _, line in ipairs(lines) do
+      local id = add({ type = 'label', label = line })
       first = first or id
     end
-    if cut then
-      add('label', 'Відповідь обірвано: вона задовга.')
-    end
+    add({ type = 'button', label = 'Копіювати питання й відповідь', onClick = function()
+      copy('Питання: ' .. question .. '\n\nВідповідь: ' .. table.concat(lines, '\n'))
+    end })
     form:set('question', { value = '' })
     -- Щойно додані рядки ще не розташовані на екрані, і фокус міг би на них не стати.
     sf.sleep(100)
@@ -1275,7 +1272,6 @@ local function open_window(service, key, model)
       return current == turn and not form.closed
     end
     busy = true
-    clear_answer()
     -- Вимкнене поле ховає клавіатуру.
     form:set('question', { enabled = false })
     form:set('status', { label = 'Чекаю на відповідь від ' .. who, visible = true })
@@ -1335,7 +1331,7 @@ sf.onCommand('open', function()
       show_missing_key(key)
       return
     end
-    -- Відразу каже про невідповідну версію SandFly, а не після того, як питання вже написано.
+    -- Відразу каже про невідповідну збірку SandFly, а не після того, як питання вже написано.
     open_sandfly()
     open_window(service, key, model)
   end)
