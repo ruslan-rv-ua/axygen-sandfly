@@ -17,7 +17,7 @@
 local manifest = {
   id = 'axygen.settings-assistant',
   name = 'Помічник налаштувань',
-  version = '2026.12.24.1',
+  version = '2026.12.24.2',
   author = 'Ruslan Iskov',
   description = 'Відповідає на питання про налаштування, жести й команди SandFly за допомогою ШІ. Нічого не змінює. Потрібні власний ключ Claude або Gemini і збірка SandFly 5164 або новіша.',
   homepage = 'https://github.com/ruslan-rv-ua/axygen-sandfly/blob/main/scripts/settings-assistant.md',
@@ -1181,7 +1181,6 @@ local opened -- вікно, відкрите останнім
 local function open_window(service, key, model)
   local form
   local title = MODELS[model] or model
-  local who = service.name .. ' ' .. title
   local hide = sf.settings.get('hideTexts') ~= false
   local world, chat
   local turn = 0 -- номер питання: за ним видно, що відповідь уже не потрібна
@@ -1189,12 +1188,33 @@ local function open_window(service, key, model)
   local timer
   local shown = {}
 
-  local function stop_waiting()
-    busy = false
+  local function stop_timer()
     if timer then
       sf.clearTimer(timer)
       timer = nil
     end
+  end
+
+  -- Поки скрипт чекає, поле й кнопка недоступні, а напис на кнопці каже чому. Вимкнене поле ще й
+  -- ховає клавіатуру. Спершу поле, потім кнопка: у зворотному порядку SandFly сам читав би новий
+  -- напис, і «Чекаю на відповідь» звучало б двічі.
+  local function set_waiting(waiting)
+    local label = waiting and 'Чекаю на відповідь від ' .. service.name .. ' ' .. title or 'Запитати'
+    form:set('question', { enabled = not waiting })
+    form:set('ask', { enabled = not waiting, label = label })
+  end
+
+  -- Показує відповідь або причину невдачі, ставить туди фокус і знову дає запитати.
+  local function finish(show, ...)
+    busy = false
+    local id = show(...)
+    -- Щойно показане ще не розташоване на екрані, і фокус міг би на нього не стати.
+    sf.sleep(100)
+    form:focus(id)
+    -- Доки фокус не перейшов із кнопки, SandFly міг би прочитати її новий напис.
+    sf.sleep(300)
+    stop_timer()
+    set_waiting(false)
   end
 
   local function clear_answer()
@@ -1206,7 +1226,10 @@ local function open_window(service, key, model)
 
   -- Попередня відповідь лишається у вікні, доки не надійде ця: якщо запит не вдасться, вона не зникне.
   local function show_answer(question, text, cut)
-    form:set('status', { visible = false })
+    local lines = to_lines(text)
+    if cut then
+      lines[#lines + 1] = 'Відповідь обірвано: вона задовга.'
+    end
     clear_answer()
     local last = 'status'
     local function add(item)
@@ -1214,10 +1237,6 @@ local function open_window(service, key, model)
       last = form:add(item, { after = last })
       shown[#shown + 1] = last
       return last
-    end
-    local lines = to_lines(text)
-    if cut then
-      lines[#lines + 1] = 'Відповідь обірвано: вона задовга.'
     end
     add({ type = 'label', label = 'Ви запитали: ' .. question })
     add({ type = 'heading', label = 'Відповідь' })
@@ -1230,32 +1249,27 @@ local function open_window(service, key, model)
       copy('Питання: ' .. question .. '\n\nВідповідь: ' .. table.concat(lines, '\n'))
     end })
     form:set('question', { value = '' })
-    -- Щойно додані рядки ще не розташовані на екрані, і фокус міг би на них не стати.
-    sf.sleep(100)
-    form:focus(first)
+    return first
   end
 
   local function show_problem(text)
     form:set('status', { label = text, visible = true })
-    form:focus('status')
+    return 'status'
   end
 
   local function remind(deadline)
-    if form.closed or not busy then
-      stop_waiting()
-    elseif sf.clock() > deadline then
+    if sf.clock() > deadline then
       -- Так буває, коли SandFly зупиняє скрипт посеред роботи.
       turn = turn + 1
       chat = nil
-      stop_waiting()
-      form:set('question', { enabled = true })
-      show_problem('Відповідь не надійшла вчасно. Спробуйте ще раз.')
-    else
+      finish(show_problem, 'Відповідь не надійшла вчасно. Спробуйте ще раз.')
+    elseif busy then
       sf.speak('Ще чекаю')
     end
   end
 
   local function submit()
+    -- Кнопку натиснули двічі, перш ніж вона стала недоступною.
     if busy then
       sf.speak('Ще чекаю на відповідь', { interrupt = true })
       return
@@ -1272,18 +1286,17 @@ local function open_window(service, key, model)
       return current == turn and not form.closed
     end
     busy = true
-    -- Вимкнене поле ховає клавіатуру.
-    form:set('question', { enabled = false })
-    form:set('status', { label = 'Чекаю на відповідь від ' .. who, visible = true })
     sf.speak('Чекаю на відповідь', { interrupt = true })
+    form:set('status', { visible = false })
+    set_waiting(true)
     local deadline = sf.clock() + ANSWER_WAIT_MS
     timer = sf.setInterval(remind, REMIND_MS, deadline)
 
-    local ok, answer, cut = pcall(function()
+    local ok, err = pcall(function()
       world = world or load_world(hide)
       refresh(world)
       if not is_needed() then
-        return nil
+        return
       end
       chat = chat or {
         service = service,
@@ -1293,31 +1306,36 @@ local function open_window(service, key, model)
         system = INSTRUCTIONS .. '\n\nПерелік екранів і пунктів\n\n' .. describe_screens(world.screens),
         history = {},
       }
-      return ask(chat, world, question, is_needed)
+      local answer, cut = ask(chat, world, question, is_needed)
+      if answer then
+        finish(show_answer, question, answer, cut)
+      end
     end)
-    if not is_needed() then
-      return
-    end
-    stop_waiting()
-    form:set('question', { enabled = true })
-    if ok and answer then
-      show_answer(question, answer, cut)
-    else
-      show_problem(explain(answer))
+    if not ok and is_needed() then
+      finish(show_problem, explain(err))
     end
   end
 
   form = sf.ui.window({
     title = 'Питання',
     items = {
-      { type = 'edit', id = 'question', label = 'Ваше питання про SandFly', onSubmit = submit },
+      -- Назва поля в hint, а не в label: label стоїть у вікні окремим написом перед полем, і
+      -- SandFly ставив би фокус на нього.
+      { type = 'edit', id = 'question', hint = 'Ваше питання про SandFly', onSubmit = submit },
       { type = 'button', id = 'ask', label = 'Запитати', onClick = submit },
       { type = 'label', id = 'status', label = '', visible = false },
       { type = 'button', id = 'close', label = 'Закрити', close = true },
     },
-    onClose = stop_waiting,
+    onClose = stop_timer,
   })
   opened = form
+
+  -- У новому вікні SandFly сам ставить фокус, десь за пів секунди, і це буде поле. Але в його
+  -- налаштуваннях це можна вимкнути. Якщо фокус уже на полі, цей виклик нічого не змінює.
+  sf.sleep(1000)
+  if not form.closed and not busy then
+    form:focus('question')
+  end
 end
 
 sf.onCommand('open', function()
