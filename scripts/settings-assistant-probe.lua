@@ -17,21 +17,20 @@
 local manifest = {
   id = 'axygen.settings-assistant-probe',
   name = 'Проба налаштувань',
-  version = '2026.12.24',
+  version = '2026.12.24.1',
   author = 'Ruslan Iskov',
   description = 'Тимчасовий скрипт для перевірки. Лише читає налаштування SandFly і показує звіт. Нічого не змінює і нічого не надсилає.',
   homepage = 'https://github.com/ruslan-rv-ua/axygen-sandfly/blob/main/scripts/settings-assistant-probe.md',
   minApiVersion = 6,
   testedApiVersion = 10,
-  -- Скрипт завантажується лише на час виконання команди.
-  onDemand = true,
   -- speech: говорити.
   -- dialogs: вікно зі звітом.
   -- clipboard: кнопка «Копіювати звіт».
+  -- input: додати команду в меню SandFly.
   -- java: прочитати налаштування SandFly. У sf цього немає.
-  permissions = { 'speech', 'dialogs', 'clipboard', 'java' },
+  permissions = { 'speech', 'dialogs', 'clipboard', 'input', 'java' },
   commands = {
-    { id = 'probe', title = 'Перевірити' },
+    { id = 'probe', title = 'Перевірити налаштування', menu = true },
   },
 }
 
