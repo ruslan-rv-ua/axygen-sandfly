@@ -17,7 +17,7 @@
 local manifest = {
   id = 'axygen.update-scripts',
   name = 'Оновлювач',
-  version = '2026.12.24',
+  version = '2026.12.24.1',
   author = 'Ruslan Iskov',
   description = 'Однією командою оновлює всі встановлені скрипти, кожен зі свого джерела.',
   homepage = 'https://github.com/ruslan-rv-ua/axygen-sandfly/blob/main/scripts/update-scripts.md',
@@ -25,9 +25,9 @@ local manifest = {
   testedApiVersion = 10,
   -- Скрипт завантажується лише на час виконання команди.
   onDemand = true,
-  -- speech: sf.speak.
+  -- speech: sf.speak. dialogs: вікно з результатом.
   -- java: запустити оновлення скриптів. У sf цього немає.
-  permissions = { 'speech', 'java' },
+  permissions = { 'speech', 'dialogs', 'java' },
   commands = {
     { id = 'update', title = 'Оновити всі скрипти' },
   },
@@ -39,8 +39,11 @@ local SCRIPTING = 'io.github.aaron_gh.sandfly.screenreader.scripting.'
 local POLL_MS = 300
 local REMIND_MS = 30 * 1000
 local GIVE_UP_MS = 5 * 60 * 1000
+-- Стільки оновлених скриптів можна назвати голосом. Довший список відкривається у вікні.
+local MAX_SPOKEN = 3
 
 local running = false
+local window = nil -- останнє вікно з результатом
 
 -- Вибирає форму слова: 1 скрипт, 2 скрипти, 5 скриптів.
 local function count(number, one, few, many)
@@ -89,29 +92,55 @@ local function wait_for(ready)
   return true
 end
 
+-- Складає відповідь із рядків: text і, якщо рядок стосується певних скриптів, їхні назви в names.
 local function report(updated, waiting, failed)
-  local parts = {}
-  if #updated > 0 then
-    parts[1] = 'Оновлено ' .. count(#updated, 'скрипт', 'скрипти', 'скриптів') .. ': ' .. table.concat(updated, ', ')
-  elseif failed then
-    parts[1] = 'Нічого не оновлено'
+  local lines = {}
+  local function add(message, names)
+    lines[#lines + 1] = { text = message, names = names }
   end
+  -- Спершу те, що потребує дії користувача.
   if #waiting > 0 then
-    parts[#parts + 1] = 'Потрібна ваша згода, щоб оновити: ' .. table.concat(waiting, ', ')
-    parts[#parts + 1] = 'Відкрийте екран Скрипти, розділ Оновлення'
+    add('Потрібна ваша згода, щоб оновити', waiting)
+    add('Відкрийте екран Скрипти, розділ Оновлення')
+  end
+  if #updated > 0 then
+    add('Оновлено ' .. count(#updated, 'скрипт', 'скрипти', 'скриптів'), updated)
+  elseif failed then
+    add('Нічого не оновлено')
   end
   if failed and not sf.device.network().connected then
-    parts[#parts + 1] = 'Немає інтернету'
+    add('Немає інтернету')
   elseif failed then
-    parts[#parts + 1] = 'Деякі джерела не вдалося перевірити. Спробуйте пізніше'
+    add('Деякі джерела не вдалося перевірити. Спробуйте пізніше')
   end
-  if #parts == 0 then
-    parts[1] = 'Нових версій немає'
+  if #lines == 0 then
+    add('Нових версій немає')
   end
-  return table.concat(parts, '. ')
+  return lines
 end
 
--- Оновлює скрипти й повертає відповідь для користувача.
+local function say(lines)
+  local parts = {}
+  for i, line in ipairs(lines) do
+    parts[i] = line.names and line.text .. ': ' .. table.concat(line.names, ', ') or line.text
+  end
+  sf.speak(table.concat(parts, '. '), { interrupt = true })
+end
+
+-- Відкриває вікно, де кожен скрипт в окремому рядку: між ними переходять свайпом.
+local function show(lines)
+  local items = {}
+  for _, line in ipairs(lines) do
+    items[#items + 1] = { type = line.names and 'heading' or 'label', label = line.text }
+    for _, name in ipairs(line.names or {}) do
+      items[#items + 1] = { type = 'label', label = name }
+    end
+  end
+  items[#items + 1] = { type = 'button', label = 'Закрити', close = true }
+  window = sf.ui.dialog({ title = 'Результат оновлення', items = items })
+end
+
+-- Оновлює скрипти. Повертає рядки відповіді та true, якщо її краще показати у вікні.
 -- before: версії скриптів до оновлення, за id. Без нього починає нове оновлення.
 local function update_all(before)
   local service = java.import('com.google.android.marvin.talkback.TalkBackService'):getInstance()
@@ -142,7 +171,7 @@ local function update_all(before)
     return result
   end)
   if not finished then
-    return 'Перевірка триває надто довго. Спробуйте пізніше'
+    return { { text = 'Перевірка триває надто довго. Спробуйте пізніше' } }
   end
 
   local updated = {}
@@ -156,20 +185,34 @@ local function update_all(before)
   for script in each(updater:available(service)) do
     waiting[#waiting + 1] = text(script:getName())
   end
-  return report(updated, waiting, result:getFailed() > 0)
+  return report(updated, waiting, result:getFailed() > 0), #waiting > 0 or #updated > MAX_SPOKEN
 end
 
 local function run(before)
   running = true
-  local ok, answer = pcall(update_all, before)
+  -- Вікно з попереднім результатом уже застаріло.
+  if window and not window.closed then
+    pcall(window.close, window)
+  end
+  local ok, lines, in_window = pcall(update_all, before)
   running = false
   sf.storage.remove('before')
   if not ok then
-    sf.log.error(answer)
-    answer = 'Не вдалося запустити оновлення. Причина в журналі скрипту Оновлювач. '
-      .. 'Скрипти можна оновити на екрані Скрипти, пункт Перевірити оновлення'
+    sf.log.error(lines)
+    lines = { {
+      text = 'Не вдалося запустити оновлення. Причина в журналі скрипту Оновлювач. '
+        .. 'Скрипти можна оновити на екрані Скрипти, пункт Перевірити оновлення',
+    } }
   end
-  sf.speak(answer, { interrupt = true })
+  if in_window then
+    local shown, err = pcall(show, lines)
+    if shown then
+      return
+    end
+    -- Наприклад, користувач вимкнув дозвіл показувати вікна або саме відкрив налаштування SandFly.
+    sf.log.warn('Вікно не відкрилося: ' .. tostring(err))
+  end
+  say(lines)
 end
 
 sf.onCommand('update', function()
