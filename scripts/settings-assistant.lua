@@ -17,15 +17,15 @@
 local manifest = {
   id = 'axygen.settings-assistant',
   name = 'Помічник налаштувань',
-  version = '2026.12.25',
+  version = '2026.12.25.1',
   author = 'Ruslan Iskov',
-  description = 'Відповідає на питання про налаштування, жести й команди SandFly за допомогою ШІ. Якщо дозволити, змінює їх, а також меню й макроси: щоразу спершу питає згоди. Потрібні власний ключ Claude або Gemini і збірка SandFly 5164 або новіша.',
+  description = 'Відповідає на питання про налаштування, жести й команди SandFly за допомогою ШІ. Якщо дозволити, змінює їх, а також меню й макроси: щоразу спершу питає згоди. Потрібні власний ключ Gemini, Claude або OpenRouter і збірка SandFly 5164 або новіша.',
   homepage = 'https://github.com/ruslan-rv-ua/axygen-sandfly/blob/main/scripts/settings-assistant.md',
   minApiVersion = 6,
   testedApiVersion = 10,
   -- Скрипт завантажений, лише доки відкрите його вікно.
   onDemand = true,
-  -- speech: говорити. dialogs: вікно з питанням і відповіддю. network: запити до Claude або Gemini.
+  -- speech: говорити. dialogs: вікно з питанням і відповіддю. network: запити до Gemini, Claude або OpenRouter.
   -- clipboard: кнопка, яка копіює питання й відповідь.
   -- java: прочитати і змінити налаштування SandFly. У sf цього немає.
   permissions = { 'speech', 'dialogs', 'network', 'clipboard', 'java' },
@@ -35,13 +35,38 @@ local manifest = {
       type = 'list',
       title = 'Який ШІ відповідає',
       options = {
-        { value = 'auto', label = 'Той, чий ключ введено. Якщо введено обидва, то Claude' },
-        { value = 'claude', label = 'Claude' },
+        { value = 'auto', label = 'Автоматично: Gemini, потім Claude, потім OpenRouter' },
         { value = 'gemini', label = 'Gemini' },
+        { value = 'claude', label = 'Claude' },
+        { value = 'openrouter', label = 'OpenRouter' },
       },
     },
     {
+      key = 'useSandflyKeys',
+      type = 'switch',
+      title = 'Брати ключі із SandFly',
+      summary = 'Якщо тут ключа немає, помічник бере той, який ви ввели в SandFly, на екрані «Сервіси ШІ». Запити помічника витрачають гроші або ліміт цього ключа.',
+      default = false,
+    },
+    {
       -- У назві має бути api_key: лише такі поля SandFly не записує у файл експорту налаштувань.
+      key = 'gemini_api_key',
+      type = 'text',
+      title = 'Ключ Gemini',
+      summary = 'Ключ доступу (API key) з облікового запису на aistudio.google.com.',
+    },
+    {
+      key = 'gemini_model',
+      type = 'list',
+      title = 'Модель Gemini',
+      options = {
+        { value = 'gemini-3.5-flash-lite', label = '3.5 Flash-Lite, найдешевша' },
+        { value = 'gemini-helium', label = 'Helium, звичайна' },
+        { value = 'gemini-4-carbon', label = '4 Carbon, найсильніша' },
+      },
+      default = 'gemini-helium',
+    },
+    {
       key = 'claude_api_key',
       type = 'text',
       title = 'Ключ Claude',
@@ -59,21 +84,30 @@ local manifest = {
       default = 'claude-sonnet-5-6',
     },
     {
-      key = 'gemini_api_key',
+      key = 'openrouter_api_key',
       type = 'text',
-      title = 'Ключ Gemini',
-      summary = 'Ключ доступу (API key) з облікового запису на aistudio.google.com.',
+      title = 'Ключ OpenRouter',
+      summary = 'Ключ доступу (API key) з облікового запису на openrouter.ai.',
     },
     {
-      key = 'gemini_model',
+      key = 'openrouter_model',
       type = 'list',
-      title = 'Модель Gemini',
+      title = 'Модель OpenRouter',
       options = {
-        { value = 'gemini-3.5-flash-lite', label = '3.5 Flash-Lite, найдешевша' },
-        { value = 'gemini-helium', label = 'Helium, звичайна' },
-        { value = 'gemini-4-carbon', label = '4 Carbon, найсильніша' },
+        { value = 'google/gemini-helium', label = 'Gemini Helium, звичайна' },
+        { value = 'anthropic/claude-sonnet-5.6', label = 'Claude Sonnet 5.6, сильна' },
+        { value = 'anthropic/claude-opus-5.6', label = 'Claude Opus 5.6, найсильніша й найдорожча' },
+        { value = 'openai/gpt-6.1-terra', label = 'GPT-6.1 Terra, швидка' },
+        { value = 'mistralai/mistral-5-flash', label = 'Mistral 5 Flash, дешева' },
+        { value = 'deepseek/deepseek-v4.1-flash-1214', label = 'DeepSeek V4.1 Flash, найдешевша' },
       },
-      default = 'gemini-helium',
+      default = 'google/gemini-helium',
+    },
+    {
+      key = 'openrouter_other_model',
+      type = 'text',
+      title = 'Інша модель OpenRouter',
+      summary = 'Назва моделі із сайту openrouter.ai, наприклад minimax/minimax-m4. Поки поле заповнене, вибір вище не діє.',
     },
     {
       key = 'hideTexts',
@@ -2347,6 +2381,8 @@ end
 --   question(text), results(list): такі шматки з питання і з відповідей скрипту на прохання ШІ.
 --   read(text, data): відповідь { item, text, calls, state }. item — шматок для chat.history.
 --     state: done — готово, calls — ШІ просить дані, cut — обірвано, refused — відмова.
+--   problem(data): помилка, яку служба надіслала замість відповіді з кодом 200. Не обов'язково.
+--   sandfly_key: запис, у якому SandFly тримає ключ цієї служби. get_key: де ключ створюють.
 
 local MODELS = {
   ['claude-haiku-5-5'] = 'Haiku 5.5',
@@ -2355,15 +2391,21 @@ local MODELS = {
   ['gemini-3.5-flash-lite'] = '3.5 Flash-Lite',
   ['gemini-helium'] = 'Helium',
   ['gemini-4-carbon'] = '4 Carbon',
+  ['google/gemini-helium'] = 'Gemini Helium',
+  ['anthropic/claude-sonnet-5.6'] = 'Claude Sonnet 5.6',
+  ['anthropic/claude-opus-5.6'] = 'Claude Opus 5.6',
+  ['openai/gpt-6.1-terra'] = 'GPT-6.1 Terra',
+  ['mistralai/mistral-5-flash'] = 'Mistral 5 Flash',
+  ['deepseek/deepseek-v4.1-flash-1214'] = 'DeepSeek V4.1 Flash',
 }
 
--- Опис дій для ШІ. Служби різняться назвою поля зі схемою.
-local function tools_json(chat, schema_field, extra)
+-- Опис дій для ШІ. Служби різняться назвою поля зі схемою і тим, що стоїть навколо опису.
+local function tools_json(chat, schema_field, before, after)
   local list = {}
   for i, tool in ipairs(allowed_tools(chat.changes)) do
-    list[i] = '{' .. (extra or '') .. '"name":' .. json.encode(tool.name)
+    list[i] = (before or '{') .. '"name":' .. json.encode(tool.name)
       .. ',"description":' .. json.encode(tool.description)
-      .. ',"' .. schema_field .. '":' .. tool.schema .. '}'
+      .. ',"' .. schema_field .. '":' .. tool.schema .. (after or '}')
   end
   return '[' .. table.concat(list, ',') .. ']'
 end
@@ -2373,6 +2415,8 @@ local SERVICES = {}
 SERVICES.claude = {
   name = 'Claude',
   key_setting = 'claude_api_key',
+  sandfly_key = 'pref_ai_claude_api_key',
+  get_key = 'Ключ Claude створюють на сайті platform.claude.com. Спершу там треба поповнити рахунок.',
   model_setting = 'claude_model',
   url = 'https://api.anthropic.com/v1/messages',
 
@@ -2449,6 +2493,8 @@ SERVICES.claude = {
 SERVICES.gemini = {
   name = 'Gemini',
   key_setting = 'gemini_api_key',
+  sandfly_key = 'pref_gemini_api_key',
+  get_key = 'Ключ Gemini створюють на сайті aistudio.google.com. Є безплатний рівень.',
   model_setting = 'gemini_model',
   url = 'https://generativelanguage.googleapis.com/v1beta/interactions',
 
@@ -2462,7 +2508,7 @@ SERVICES.gemini = {
       -- Не зберігати розмову на серверах Google.
       '"store":false',
       '"system_instruction":' .. json.encode(chat.system),
-      '"tools":' .. tools_json(chat, 'parameters', '"type":"function",'),
+      '"tools":' .. tools_json(chat, 'parameters', '{"type":"function",'),
       '"generation_config":{"thinking_level":"' .. EFFORT .. '","max_output_tokens":' .. MAX_TOKENS .. '}',
       '"input":[' .. table.concat(chat.history, ',') .. ']',
     }, ',') .. '}'
@@ -2523,21 +2569,140 @@ SERVICES.gemini = {
   end,
 }
 
--- Повертає службу, ключ і модель. Якщо ключа немає, повертає nil і назву вибраної служби.
+-- OpenRouter передає запити моделям різних компаній. Наскільки довго думати, вирішує сама модель:
+-- рівні, які вони приймають, різні.
+SERVICES.openrouter = {
+  name = 'OpenRouter',
+  key_setting = 'openrouter_api_key',
+  sandfly_key = 'pref_ai_openrouter_api_key',
+  get_key = 'Ключ OpenRouter створюють на сайті openrouter.ai. Спершу там треба поповнити рахунок.',
+  model_setting = 'openrouter_model',
+  other_model_setting = 'openrouter_other_model',
+  url = 'https://openrouter.ai/api/v1/chat/completions',
+
+  headers = function(chat)
+    return { Authorization = 'Bearer ' .. chat.key }
+  end,
+
+  body = function(chat)
+    -- Claude запам'ятовує початок розмови, лише коли про це просять. Решта моделей робить це сама.
+    local cache = chat.model:find('^anthropic/') and '"cache_control":{"type":"ephemeral"}' or nil
+    local system = '{"role":"system","content":[{"type":"text","text":' .. json.encode(chat.system)
+      .. (cache and ',' .. cache or '') .. '}]}'
+    return '{' .. table.concat({
+      '"model":' .. json.encode(chat.model),
+      '"max_tokens":' .. MAX_TOKENS,
+      '"tools":' .. tools_json(chat, 'parameters', '{"type":"function","function":{', '}}'),
+      '"messages":[' .. system .. ',' .. table.concat(chat.history, ',') .. ']',
+      cache,
+    }, ',') .. '}'
+  end,
+
+  question = function(text)
+    return '{"role":"user","content":' .. json.encode(text) .. '}'
+  end,
+
+  results = function(list)
+    local messages = {}
+    for i, result in ipairs(list) do
+      messages[i] = '{"role":"tool","tool_call_id":' .. json.encode(result.id)
+        .. ',"content":' .. json.encode((result.failed and 'Помилка. ' or '') .. result.text) .. '}'
+    end
+    return table.concat(messages, ',')
+  end,
+
+  problem = function(data)
+    local choice = type(data.choices) == 'table' and data.choices[1] or {}
+    local err = data.error or choice.error
+    return type(err) == 'table' and err or nil
+  end,
+
+  read = function(text, data)
+    local choice = type(data.choices) == 'table' and data.choices[1] or {}
+    local message = type(choice.message) == 'table' and choice.message or {}
+    local calls = {}
+    for i, call in ipairs(type(message.tool_calls) == 'table' and message.tool_calls or {}) do
+      local action = type(call['function']) == 'table' and call['function'] or {}
+      -- Аргументи тут — текст із JSON. Незрозумілі стають порожніми, і ШІ дізнається, чого бракує.
+      local ok, input = pcall(json.decode, action.arguments)
+      calls[i] = { id = call.id, name = action.name, input = ok and input or nil }
+    end
+    local states = { stop = 'done', tool_calls = 'calls', length = 'cut', content_filter = 'refused' }
+    local state = states[choice.finish_reason]
+    if state == 'done' and #calls > 0 then
+      state = 'calls'
+    end
+    return {
+      item = raw_field(raw_field(text, 'choices') or '', 'message'),
+      text = type(message.content) == 'string' and message.content or '',
+      calls = calls,
+      state = state,
+      stop = choice.finish_reason,
+    }
+  end,
+
+  usage = function(data)
+    local usage = type(data.usage) == 'table' and data.usage or {}
+    local details = type(usage.prompt_tokens_details) == 'table' and usage.prompt_tokens_details or {}
+    local cached = details.cached_tokens or 0
+    return {
+      new = (usage.prompt_tokens or 0) - cached,
+      cached = cached,
+      answer = usage.completion_tokens or 0,
+    }
+  end,
+}
+
+local ORDER = { 'gemini', 'claude', 'openrouter' } -- кого брати, коли ключів кілька
+
+local function own_key(service)
+  local key = trim(sf.settings.get(service.key_setting))
+  if key:find('[^!-~]') then
+    fail('Ключ ' .. service.name .. ' введено неправильно: у ньому є зайві символи. Скопіюйте його й вставте ще раз.')
+  end
+  return key
+end
+
+-- Повертає функцію, яка дає ключ служби з екрана SandFly «Сервіси ШІ».
+local function sandfly_keys()
+  local prefs = preferences(open_sandfly())
+  return function(service)
+    local ok, key = pcall(function() return prefs:getString(service.sandfly_key, '') end)
+    if not ok then
+      sf.log.error(tostring(key))
+      fail('Не вдалося прочитати ключ із SandFly. Введіть його в налаштуваннях помічника.')
+    end
+    -- SandFly теж відкидає пробіли й невидимі знаки, які потрапляють у ключ під час копіювання.
+    return (tostring(key or ''):gsub('[^!-~]', ''))
+  end
+end
+
+local function chosen_model(service)
+  local other = service.other_model_setting and trim(sf.settings.get(service.other_model_setting)) or ''
+  -- Замість назви могли вставити адресу сторінки моделі.
+  other = other:gsub('^https?://openrouter%.ai/', '')
+  return other ~= '' and other or sf.settings.get(service.model_setting)
+end
+
+-- Повертає { service, key, model, from_sandfly } або nil, якщо ключа немає. Друге значення —
+-- служба, яку вибрала людина. Ключі, введені в самому скрипті, головніші за ключі із SandFly.
 local function choose_service()
   local wanted = sf.settings.get('provider')
-  local order = SERVICES[wanted] and { wanted } or { 'claude', 'gemini' }
-  for _, id in ipairs(order) do
-    local service = SERVICES[id]
-    local key = trim(sf.settings.get(service.key_setting))
-    if key:find('[^!-~]') then
-      fail('Ключ ' .. service.name .. ' введено неправильно: у ньому є зайві символи. Скопіюйте його й вставте ще раз.')
-    end
-    if key ~= '' then
-      return service, key, sf.settings.get(service.model_setting)
+  local order = SERVICES[wanted] and { wanted } or ORDER
+  local function first(get_key, from_sandfly)
+    for _, id in ipairs(order) do
+      local service = SERVICES[id]
+      local key = get_key(service)
+      if key ~= '' then
+        return { service = service, key = key, model = chosen_model(service), from_sandfly = from_sandfly }
+      end
     end
   end
-  return nil, SERVICES[wanted] and SERVICES[wanted].name
+  local found = first(own_key, false)
+  if not found and sf.settings.get('useSandflyKeys') == true then
+    found = first(sandfly_keys(), true)
+  end
+  return found, SERVICES[wanted]
 end
 
 ---------------------------------------------------------------------------------------------------
@@ -2547,26 +2712,38 @@ end
 local REFUSALS = { safety = true, recitation = true, language = true, prohibited_content = true, spii = true,
   blocklist = true, content_blocked = true }
 
-local function read_error(response)
-  local ok, data = pcall(json.decode, response.body)
-  local err = ok and type(data) == 'table' and type(data.error) == 'table' and data.error or {}
+local function read_error(err)
   -- Claude уточнює причину в details, але не завжди.
   local details = type(err.details) == 'table' and err.details or {}
   return tostring(details.error_code or err.type or err.code or ''), tostring(err.message or '')
 end
 
+local function error_in(body)
+  local ok, data = pcall(json.decode, body)
+  return ok and type(data) == 'table' and type(data.error) == 'table' and data.error or {}
+end
+
 local function describe_error(chat, status, code, message)
   local name = chat.service.name
+  if status == 404 and message:find('tool use', 1, true) then
+    return 'Модель ' .. chat.title .. ' не вміє користуватися діями помічника. Виберіть іншу в налаштуваннях скрипту.'
+  elseif status == 400 and message:find('valid model ID', 1, true) then
+    status = 404
+  end
   if REFUSALS[code] then
     return name .. ' відмовився відповідати. Спробуйте поставити питання інакше.'
   elseif status == 401 then
-    return name .. ' не прийняв ключ. Перевірте його в налаштуваннях скрипту.'
+    return name .. ' не прийняв ключ. ' .. (chat.from_sandfly
+      and 'Перевірте його в SandFly, на екрані «Сервіси ШІ», і відкрийте помічника знову.'
+      or 'Перевірте його в налаштуваннях скрипту.')
   elseif status == 402 then
     return 'На рахунку ' .. name .. ' закінчилися гроші. Поповніть його й спробуйте ще раз.'
   elseif status == 403 then
     return 'Із цим ключем ' .. name .. ' не дає доступу до моделі ' .. chat.title .. '. Виберіть іншу модель або перевірте свій обліковий запис.'
   elseif status == 404 then
     return name .. ' не має моделі ' .. chat.title .. '. Виберіть іншу в налаштуваннях скрипту.'
+  elseif status == 408 then
+    return name .. ' не дочекався відповіді моделі ' .. chat.title .. '. Спробуйте ще раз або виберіть швидшу модель.'
   elseif status == 413 then
     return 'Розмова завелика. Закрийте вікно й відкрийте помічника знову.'
   elseif code == 'quota_exceeded' then
@@ -2613,15 +2790,22 @@ local function send(chat, is_needed)
     fail('Немає зв\'язку з ' .. service.name .. '. Перевірте інтернет і спробуйте ще раз.')
   end
 
+  local function refuse(status, err)
+    local code, message = read_error(err)
+    sf.log.warn(string.format('%s: код %d, %s. %s', chat.model, status, code, shorten(message, 500)))
+    fail(describe_error(chat, status, code, message))
+  end
   if not response.ok then
-    local code, message = read_error(response)
-    sf.log.warn(string.format('%s: код %d, %s. %s', chat.model, response.status, code, shorten(message, 500)))
-    fail(describe_error(chat, response.status, code, message))
+    refuse(response.status, error_in(response.body))
   end
   local decoded, data = pcall(json.decode, response.body)
   if not decoded or type(data) ~= 'table' then
     sf.log.error('Незрозуміла відповідь: ' .. tostring(data))
     fail(service.name .. ' надіслав незрозумілу відповідь. Спробуйте ще раз.')
+  end
+  local err = service.problem and service.problem(data)
+  if err then
+    refuse(integer(err.code), err)
   end
   local usage = service.usage(data)
   sf.log.info(string.format('%s: відповідь за %.1f с. Токени: нові %d, з кешу %d, відповідь %d',
@@ -2697,15 +2881,21 @@ local function to_lines(text)
   return lines
 end
 
-local function show_missing_key(name)
+local function show_missing_key(wanted)
+  local with_sandfly = sf.settings.get('useSandflyKeys') == true
+  local lines = { (wanted and 'Немає ключа до ' .. wanted.name or 'Немає ключа до ШІ')
+    .. (with_sandfly and ': ні в помічнику, ні в SandFly.' or '.') }
+  for _, id in ipairs(ORDER) do
+    if not wanted or wanted == SERVICES[id] then
+      lines[#lines + 1] = SERVICES[id].get_key
+    end
+  end
+  lines[#lines + 1] = 'Введіть ключ у налаштуваннях SandFly: Скрипти, Помічник налаштувань, Налаштування.'
+  lines[#lines + 1] = with_sandfly and 'Або введіть його в SandFly, на екрані «Сервіси ШІ».'
+    or 'Якщо ключ уже введено в SandFly, на екрані «Сервіси ШІ», увімкніть у налаштуваннях помічника «Брати ключі із SandFly».'
   local items = {}
-  for _, line in ipairs({
-    name and 'Вибрано ' .. name .. ', але його ключ не введено.' or 'Помічникові потрібен ключ Claude або Gemini.',
-    'Ключ Claude створюють на сайті platform.claude.com. Спершу там треба поповнити рахунок.',
-    'Ключ Gemini створюють на сайті aistudio.google.com. Є безплатний рівень.',
-    'Введіть ключ у налаштуваннях SandFly: Скрипти, Помічник налаштувань, Налаштування.',
-  }) do
-    items[#items + 1] = { type = 'label', label = line }
+  for i, line in ipairs(lines) do
+    items[i] = { type = 'label', label = line }
   end
   items[#items + 1] = { type = 'button', label = 'Закрити', close = true }
   sf.ui.window({ title = 'Потрібен ключ', items = items })
@@ -2723,9 +2913,10 @@ local function run_undo()
   end
 end
 
-local function open_window(service, key, model)
+local function open_window(choice)
   local form
-  local title = MODELS[model] or model
+  local service = choice.service
+  local title = MODELS[choice.model] or choice.model
   local hide, changes = sf.settings.get('hideTexts') ~= false, sf.settings.get('allowChanges') == true
   local world, chat
   local turn = 0 -- номер питання: за ним видно, що відповідь уже не потрібна
@@ -2861,8 +3052,9 @@ local function open_window(service, key, model)
       end
       chat = chat or {
         service = service,
-        key = key,
-        model = model,
+        key = choice.key,
+        from_sandfly = choice.from_sandfly,
+        model = choice.model,
         title = title,
         changes = changes,
         system = INSTRUCTIONS:format(changes and WITH_CHANGES or NO_CHANGES)
@@ -2914,14 +3106,14 @@ sf.onCommand('open', function()
       opened:focus('question')
       return
     end
-    local service, key, model = choose_service()
-    if not service then
-      show_missing_key(key)
+    local choice, wanted = choose_service()
+    if not choice then
+      show_missing_key(wanted)
       return
     end
     -- Відразу каже про невідповідну збірку SandFly, а не після того, як питання вже написано.
     open_sandfly()
-    open_window(service, key, model)
+    open_window(choice)
   end)
   if not ok then
     sf.speak(explain(err), { interrupt = true })
