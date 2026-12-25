@@ -17,7 +17,7 @@
 local manifest = {
   id = 'axygen.settings-assistant',
   name = 'Помічник налаштувань',
-  version = '2026.12.25.1',
+  version = '2026.12.25.2',
   author = 'Ruslan Iskov',
   description = 'Відповідає на питання про налаштування, жести й команди SandFly за допомогою ШІ. Якщо дозволити, змінює їх, а також меню й макроси: щоразу спершу питає згоди. Потрібні власний ключ Gemini, Claude або OpenRouter і збірка SandFly 5164 або новіша.',
   homepage = 'https://github.com/ruslan-rv-ua/axygen-sandfly/blob/main/scripts/settings-assistant.md',
@@ -98,6 +98,7 @@ local manifest = {
         { value = 'anthropic/claude-sonnet-5.6', label = 'Claude Sonnet 5.6, сильна' },
         { value = 'anthropic/claude-opus-5.6', label = 'Claude Opus 5.6, найсильніша й найдорожча' },
         { value = 'openai/gpt-6.1-terra', label = 'GPT-6.1 Terra, швидка' },
+        { value = 'anthropic/claude-haiku-5.5', label = 'Claude Haiku 5.5, дешева' },
         { value = 'mistralai/mistral-5-flash', label = 'Mistral 5 Flash, дешева' },
         { value = 'deepseek/deepseek-v4.1-flash-1214', label = 'DeepSeek V4.1 Flash, найдешевша' },
       },
@@ -2395,6 +2396,7 @@ local MODELS = {
   ['anthropic/claude-sonnet-5.6'] = 'Claude Sonnet 5.6',
   ['anthropic/claude-opus-5.6'] = 'Claude Opus 5.6',
   ['openai/gpt-6.1-terra'] = 'GPT-6.1 Terra',
+  ['anthropic/claude-haiku-5.5'] = 'Claude Haiku 5.5',
   ['mistralai/mistral-5-flash'] = 'Mistral 5 Flash',
   ['deepseek/deepseek-v4.1-flash-1214'] = 'DeepSeek V4.1 Flash',
 }
