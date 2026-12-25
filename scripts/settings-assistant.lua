@@ -17,7 +17,7 @@
 local manifest = {
   id = 'axygen.settings-assistant',
   name = 'Помічник налаштувань',
-  version = '2026.12.24.2',
+  version = '2026.12.24.3',
   author = 'Ruslan Iskov',
   description = 'Відповідає на питання про налаштування, жести й команди SandFly за допомогою ШІ. Нічого не змінює. Потрібні власний ключ Claude або Gemini і збірка SandFly 5164 або новіша.',
   homepage = 'https://github.com/ruslan-rv-ua/axygen-sandfly/blob/main/scripts/settings-assistant.md',
@@ -208,6 +208,24 @@ end
 -- Налаштування SandFly
 
 local HIDDEN = 'приховано'
+local ANDROID = 'http://schemas.android.com/apk/res/android'
+
+-- Види налаштувань за назвами, які вони мають в описах екранів. Решта пунктів — екрани й кнопки.
+local KINDS = {
+  { 'GestureList', 'command' }, { 'Switch', 'switch' }, { 'CheckBox', 'switch' }, { 'MultiSelect', 'multi' },
+  { 'List', 'list' }, { 'SeekBar', 'slider' }, { 'SpeechRate', 'slider' }, { 'EditText', 'text' },
+}
+
+-- Гучність телефону. ШІ бачить її як останній екран переліку. Скрипт її лише читає.
+local STREAMS = {
+  { 'media', 'Гучність медіа' }, { 'call', 'Гучність розмови' }, { 'ring', 'Гучність дзвінка' },
+  { 'notification', 'Гучність сповіщень' }, { 'alarm', 'Гучність будильника' },
+  { 'accessibility', 'Спеціальні можливості: гучність' }, { 'system', 'Гучність звуку системи' },
+}
+local RINGER_MODES = { normal = 'звичайний, зі звуком', vibrate = 'режим вібрації', silent = 'беззвучний режим' }
+
+-- Ці два профілі жестів SandFly додає всім. Назви решти — тексти користувача.
+local SANDFLY_PROFILES = { default_text = 'Навігація за текстом', default_objects = 'Об’єктна навігація' }
 
 -- Частини SandFly, які читають його налаштування. Вони не для скриптів, тому в іншій версії
 -- SandFly їх може не бути.
@@ -276,13 +294,15 @@ local function read_items(entries)
     breathe()
     local entry = entries:get(i)
     local title = text_of(entry:getTitle())
+    local class = tostring(entry:getScreen())
     -- Команди в переліку теж є, але їх дає sf.commands.list().
-    if title and not tostring(entry:getScreen()):find('%.CommandFragment$') then
+    if title and not class:find('%.CommandFragment$') then
       local item = {
         id = #items + 1,
         title = title,
         key = text_of(entry:getKey()),
         summary = text_of(entry:getSummary()),
+        class = class,
         path = {},
       }
       local path = entry:getPath()
@@ -307,6 +327,22 @@ local function read_items(entries)
   return items
 end
 
+local function add_phone_volume(items)
+  local function add(title, read)
+    items[#items + 1] = { id = #items + 1, title = title, path = { 'Гучність телефону' }, read = read }
+  end
+  for _, stream in ipairs(STREAMS) do
+    add(stream[2], function()
+      local volume = sf.device.volume(stream[1])
+      return volume.level .. ' із ' .. volume.max .. (volume.muted and ', звук вимкнено' or '')
+    end)
+  end
+  add('Режим звуку', function()
+    local mode = sf.device.ringerMode()
+    return RINGER_MODES[mode] or mode
+  end)
+end
+
 local function group_by_screen(items)
   local screens, by_path = {}, {}
   for _, item in ipairs(items) do
@@ -321,6 +357,123 @@ local function group_by_screen(items)
     item.screen = screen
   end
   return screens
+end
+
+-- Описи, з яких SandFly будує свої екрани. Лише в них видно вид пункту й типове значення.
+-- Повертає { [ключ] = { kind, default, opens, unsaved } }:
+--   kind — switch, list, multi, slider, text, command, screen або button;
+--   opens — екран, який відкриває пункт; unsaved — SandFly не записує цього значення.
+local function read_descriptions(sandfly)
+  local started = sf.clock()
+  local resources, package = sandfly.service:getResources(), sandfly.service:getPackageName()
+  local breathe = make_breather()
+  local described = {}
+
+  -- Поле пункту. Записане прямо — завжди текст, а посилання замінюємо тим, що за ним стоїть.
+  local function attribute(parser, name)
+    local id = integer(parser:getAttributeResourceValue(ANDROID, name, 0))
+    if id == 0 then
+      return (parser:getAttributeValue(ANDROID, name))
+    end
+    local kind = tostring(resources:getResourceTypeName(id))
+    if kind == 'bool' then
+      return resources:getBoolean(id)
+    elseif kind == 'integer' then
+      return integer(resources:getInteger(id))
+    elseif kind == 'array' then
+      local list, values = {}, resources:getStringArray(id)
+      for i = 1, #values do
+        list[i] = tostring(values[i])
+      end
+      table.sort(list)
+      return list
+    end
+    return tostring(resources:getString(id))
+  end
+
+  local function read_item(parser, skip_gestures)
+    local tag = tostring(parser:getName()):match('[^.]*$')
+    if skip_gestures and tag:find('^GestureList') then
+      return
+    end
+    local key = text_of(attribute(parser, 'key'))
+    -- Сам екран чи група пунктів можуть мати ту саму назву, що й пункт. Важить пункт.
+    if not key or (described[key] and (tag:find('Screen$') or tag:find('Category$'))) then
+      return
+    end
+    local about = {}
+    for _, kind in ipairs(KINDS) do
+      if tag:find(kind[1], 1, true) then
+        about.kind = kind[2]
+        break
+      end
+    end
+    if about.kind then
+      local default = attribute(parser, 'defaultValue')
+      if about.kind == 'switch' and type(default) == 'string' then
+        default = default == 'true'
+      elseif about.kind == 'slider' then
+        default = math.tointeger(tonumber(default))
+      elseif type(default) == 'number' then
+        default = tostring(default)
+      end
+      about.default = default
+      about.unsaved = attribute(parser, 'persistent') == 'false'
+    else
+      about.opens = attribute(parser, 'fragment')
+      about.kind = about.opens and 'screen' or 'button'
+    end
+    described[key] = about
+  end
+
+  -- Номери описів ідуть підряд. Понад тисячу жестів пропускаємо: їх дає read_gestures.
+  local gestures = integer(resources:getIdentifier('gesture_preferences', 'xml', package))
+  local id = integer(resources:getIdentifier('preferences', 'xml', package)) & ~0xFFFF
+  local missing, broken, reason = 0, 0, nil
+  while missing < 5 do
+    local found, parser = pcall(function() return resources:getXml(id) end)
+    missing = found and 0 or missing + 1
+    local ok, err = pcall(function()
+      local event = found and 0 or 1
+      while event ~= 1 do -- 1 — кінець опису, 2 — початок пункту
+        event = integer(parser:next())
+        if event == 2 then
+          breathe()
+          read_item(parser, id == gestures)
+        end
+      end
+    end)
+    if not ok then
+      broken, reason = broken + 1, reason or err
+    end
+    id = id + 1
+  end
+  if broken > 0 then
+    sf.log.warn('Не прочитано описів екранів: ' .. broken .. '. Перша помилка: ' .. tostring(reason))
+  end
+  if next(described) == nil then
+    error('описів екранів не знайдено', 0)
+  end
+  sf.log.info(string.format('Описи екранів прочитано за %d мс', math.floor(sf.clock() - started)))
+  return described
+end
+
+-- Читає запис SandFly. Друге повернене значення каже, що це: saved — збережене, default — типове,
+-- unknown — не змінювали, а типового скрипт не знає, closed — SandFly не дає цього прочитати.
+local function read_value(world, key, default)
+  local service, backup = world.sandfly.service, world.sandfly.backup
+  local full_key = tostring(backup:profileKeyOf(service, key))
+  local value = backup:readProfileValue(service, full_key)
+  if value ~= nil then
+    return value, 'saved'
+  end
+  if default == nil then
+    default = backup:currentOrDefault(service, full_key)
+  end
+  if default ~= nil then
+    return default, 'default'
+  end
+  return nil, backup:isProfileKey(service, full_key) and 'unknown' or 'closed'
 end
 
 -- Дії всіх жестів у вибраній розкладці й наборі: { [ключ жесту] = команда }.
@@ -355,6 +508,50 @@ local function read_passed_gestures(sandfly)
   return passed
 end
 
+-- Команди на клавішах гучності: { [ключ] = команда }. У SandFly вони записані так само, як жести.
+local function read_volume_keys(world)
+  local commands = {}
+  for key, about in pairs(world.described) do
+    if about.kind == 'command' then
+      commands[key] = read_value(world, key, about.default)
+    end
+  end
+  return commands
+end
+
+local function profile_name(world, name)
+  return world.hide and 'з прихованою назвою' or '«' .. name .. '»'
+end
+
+-- Профіль жестів, який зараз діє: { name, gestures }, або false. Його команди важливіші за екран «Жести».
+local function read_gesture_profile(world)
+  local id = read_value(world, 'pref_gesture_profile', '')
+  if id == '' then
+    return false
+  end
+  for _, profile in ipairs(json.decode((read_value(world, 'pref_gesture_profiles', '[]')))) do
+    if profile.id == id then
+      local known = world.hide and SANDFLY_PROFILES[id]
+      return {
+        name = known and '«' .. known .. '»' or profile_name(world, profile.name or id),
+        gestures = profile.gestures or {},
+      }
+    end
+  end
+  return false
+end
+
+-- Голосовий профіль, який зараз діє: { name, prefix }, або false. prefix — початок назв його записів.
+local function read_voice_profile(world)
+  local id = read_value(world, 'pref_voice_profile', '')
+  local ids = ',' .. read_value(world, 'pref_voice_profile_ids', '') .. ','
+  if id == '' or not ids:find(',' .. id .. ',', 1, true) then
+    return false
+  end
+  local prefix = 'pref_voice_profile_' .. id .. '_'
+  return { name = profile_name(world, (read_value(world, prefix .. 'name', ''))), prefix = prefix }
+end
+
 -- Команди SandFly та їхні назви. Із hide пропускає ті, які створив користувач: макроси, меню,
 -- профілі. Їхні назви — це теж його тексти.
 local function read_commands(sandfly, hide)
@@ -375,29 +572,64 @@ local function load_world(hide)
   local started = sf.clock()
   local sandfly = open_sandfly()
   local items = read_items(request_index(sandfly))
-  local world = { sandfly = sandfly, hide = hide, items = items, screens = group_by_screen(items) }
+  add_phone_volume(items)
+  local world = { sandfly = sandfly, hide = hide, items = items, screens = group_by_screen(items), classes = {} }
+  for _, item in ipairs(items) do
+    world.classes[item.class or ''] = true
+  end
   sf.log.info(string.format('Прочитано екранів: %d, пунктів: %d, за %d мс', #world.screens, #items,
     math.floor(sf.clock() - started)))
   return world
 end
 
--- Жести й команди читаємо перед кожним питанням: доки вікно відкрите, їх могли змінити.
+-- Що робить жест: команда з екрана «Жести» й команда профілю жестів, якщо в ньому вона інша.
+local function gesture_commands(world, key)
+  local usual = world.gestures[key]
+  local special = world.gesture_profile and world.gesture_profile.gestures[key]
+  return usual, special ~= usual and special or nil
+end
+
+-- Жести, команди й профілі читаємо перед кожним питанням: доки вікно відкрите, їх могли змінити.
 local function refresh(world)
   world.gestures = read_gestures(world.sandfly)
   world.commands, world.titles, world.own = read_commands(world.sandfly, world.hide)
-  local ok, passed = pcall(read_passed_gestures, world.sandfly)
-  if not ok then
-    sf.log.warn('Не вдалося дізнатися, чи діють свайпи двома пальцями: ' .. tostring(passed))
+
+  -- Без цього помічник працює, але знає менше. Про це він має сказати.
+  world.troubles = {}
+  local function try(trouble, read, ...)
+    local ok, result = pcall(read, ...)
+    if ok then
+      return result
+    end
+    sf.log.warn(trouble .. ': ' .. tostring(result))
+    world.troubles[#world.troubles + 1] = trouble .. '. Скажи про це, якщо це стосується питання.'
   end
-  world.passed = ok and passed or {}
-  -- На які жести призначено кожну команду. Жестів, яких немає в переліку, телефон не підтримує.
+  -- Описи екранів, на відміну від решти, не міняються.
+  world.described = world.described
+    or try('Не вдалося прочитати, які значення типові', read_descriptions, world.sandfly)
+  local volume_keys = try('Не вдалося прочитати команд на клавішах гучності', read_volume_keys, world) or {}
+  world.passed = try('Не вдалося дізнатися, чи діють свайпи двома пальцями', read_passed_gestures, world.sandfly) or {}
+  world.gesture_profile = try('Не вдалося дізнатися, чи діє профіль жестів', read_gesture_profile, world)
+  world.voice_profile = try('Не вдалося дізнатися, чи діє голосовий профіль', read_voice_profile, world)
+
+  -- На які жести й клавіші гучності призначено кожну команду. Жестів, яких немає в переліку,
+  -- телефон не підтримує.
   world.assigned = {}
-  for _, item in ipairs(world.items) do
-    local command = item.key and world.gestures[item.key]
-    if command and not world.passed[item.key] then
+  local function assign(command, item, note)
+    if command then
       local list = world.assigned[command] or {}
       world.assigned[command] = list
-      list[#list + 1] = item.screen.path .. ' > ' .. item.title
+      list[#list + 1] = item.screen.path .. ' > ' .. item.title .. (note or '')
+    end
+  end
+  for _, item in ipairs(world.items) do
+    local key = item.key
+    if key and world.gestures[key] and not world.passed[key] then
+      local usual, special = gesture_commands(world, key)
+      assign(special, item, ', бо діє профіль жестів')
+      assign(usual, item, special and ', але зараз не діє через профіль жестів')
+    elseif key then
+      assign(volume_keys[key], item)
     end
   end
 end
@@ -406,7 +638,64 @@ end
 -- Значення налаштувань словами
 
 -- Такі записи не потрапляють до ШІ ніколи.
-local SECRETS = { 'api_key', 'password', 'passwd', 'passphrase', 'token', 'secret', 'licen' }
+local SECRETS = { 'api_key', 'channel_key', 'password', 'passwd', 'passphrase', 'token', 'secret', 'licen' }
+
+local NOT_CHANGED = 'не змінювали, типове визначає сама SandFly'
+
+-- Повзунки, які тримають своє значення під іншою назвою. full — скільки там записано, коли це 100%.
+local SLIDERS = {
+  pref_speech_volume_seekbar_key_int = { key = 'pref_speech_volume', full = 100, default = '100' },
+  pref_speech_rate_seekbar_key_int = { key = 'pref_rate_volume', full = 1, default = '1.0' },
+  pref_speech_pitch_seekbar_key_int = { key = 'pref_pitch_volume', full = 1, default = '1.0' },
+  pref_soundback_volume_seekbar_int = { key = 'pref_soundback_volume', full = 100, default = '50' },
+}
+
+-- Перемикач, який лише показує стан. Записано його під іншою назвою.
+local RECORDS = { pref_explore_by_touch_reflect = 'pref_explore_by_touch' }
+
+-- Що голосовий профіль має своє. Поки він діє, ці налаштування з екрана «Мовлення» не діють.
+local VOICE_FIELDS = {
+  pref_tts_engine = 'engine',
+  pref_tts_language = 'language',
+  pref_tts_voice = 'voice',
+  pref_speech_volume_seekbar_key_int = 'volume',
+  pref_speech_rate_seekbar_key_int = 'rate',
+  pref_speech_pitch_seekbar_key_int = 'pitch',
+  pref_speech_rate_boost = 'rateboost',
+  pref_speak_in_phrases = 'phrases',
+  pref_google_newer_voice_model = 'googlenewermodel',
+}
+
+-- Екрани, де вибирають один варіант із кількох. Вибране SandFly записує під назвою key, а значення
+-- й напис кожного варіанта дає перелік options.
+local ONE_OF = {
+  TypingMethodPrefFragment = {
+    key = 'pref_typing_confirmation', default = '1', options = 'TypingMethodPref', value = 'getMethod',
+  },
+  FocusDelayPrefFragment = {
+    key = 'pref_touch_focus_time_out_key', default = '150', options = 'FocusDelayPref', value = 'getDelay',
+  },
+  TypingFocusDelayPrefFragment = {
+    key = 'pref_typing_focus_time_out_key', default = '300', options = 'TypingFocusDelayPref', value = 'getDelay',
+  },
+  TextFormattingAnnouncementModeFragment = {
+    key = 'pref_text_formatting_announcement_mode_key', default = 'SPEECH_SOUND',
+    options = 'AnouncementModePref', value = 'getModeId', resource = 'getString',
+  },
+  -- Типовий колір — перший у переліку.
+  FocusIndicatorPrefFragment = {
+    key = 'pref_border_color_key', options = 'FocusIndicatorPref', value = 'getColorId', resource = 'getColor',
+  },
+}
+
+-- Час, який SandFly записує у хвилинах від півночі.
+local TIMES = {
+  pref_notification_quiet_start = true,
+  pref_notification_quiet_end = true,
+  pref_notification_summary_time = true,
+  pref_notification_clock_quiet_start = true,
+  pref_notification_clock_quiet_end = true,
+}
 
 local function is_secret(key)
   key = key:lower()
@@ -416,6 +705,15 @@ local function is_secret(key)
     end
   end
   return false
+end
+
+-- Де людині подивитися самій те, чого помічник не бачить.
+local function where(item)
+  return #item.path > 0 and 'на екрані «' .. table.concat(item.path, '», «') .. '»' or 'на головному екрані налаштувань'
+end
+
+local function number_text(value)
+  return math.tointeger(value) and tostring(math.tointeger(value)) or string.format('%.6g', value)
 end
 
 local function describe_command(world, id)
@@ -431,82 +729,163 @@ local function describe_command(world, id)
   return text_of(world.sandfly.commands:label(world.sandfly.service, id)) or 'невідома дія'
 end
 
--- Деякі числа SandFly зберігає як текст. Число це чи текст користувача, видно з типового значення.
-local function is_number_setting(sandfly, key)
-  local resources = sandfly.service:getResources()
-  local id = integer(resources:getIdentifier(key .. '_default', 'string', sandfly.service:getPackageName()))
-  return id ~= 0 and tonumber(tostring(resources:getString(id))) ~= nil
+local function describe_gesture(world, key)
+  if world.passed[key] then
+    return 'SandFly не обробляє цього жесту: ним прокручують вміст додатків'
+  end
+  local usual, special = gesture_commands(world, key)
+  if not special then
+    return describe_command(world, usual)
+  end
+  return describe_command(world, special) .. ', бо діє профіль жестів ' .. world.gesture_profile.name
+    .. '. Без профілю: ' .. describe_command(world, usual)
 end
 
-local function describe_text(world, item, value)
-  local known = item.labels and item.labels[value] or world.titles[value]
-  if known then
-    return known
+-- Напис варіанта, який вибрано на екрані з ONE_OF, або nil, якщо записаного немає серед варіантів.
+local function chosen_option(world, screen)
+  local one_of = ONE_OF[screen]
+  local resources = world.sandfly.service:getResources()
+  local saved = read_value(world, one_of.key, one_of.default)
+  local options = java.import(ROOT .. 'screenreader.preference.base.' .. screen .. '$' .. one_of.options):values()
+  for i = 1, #options do
+    local value = integer(options[i][one_of.value](options[i]))
+    if one_of.resource then
+      value = resources[one_of.resource](resources, value)
+    end
+    if saved == nil or tostring(value) == tostring(saved) then
+      return text_of(resources:getString(integer(options[i]:getTitleId())))
+    end
   end
-  if value == 'UNASSIGNED' then
-    return 'не призначено'
+end
+
+local function describe_active(profile)
+  if profile == nil then
+    return 'Чи діє зараз якийсь профіль, дізнатися не вдалося'
   end
-  if tonumber(value) and is_number_setting(world.sandfly, item.key) then
-    return value
+  return profile and 'Зараз діє профіль ' .. profile.name or 'Зараз жоден профіль не діє'
+end
+
+local function describe_link(world, class)
+  local screen = class:match('[^.]*$')
+  if ONE_OF[screen] then
+    local chosen = chosen_option(world, screen)
+    return 'це екран, на ньому вибрано ' .. (chosen and '«' .. chosen .. '»' or 'щось, чого помічник не впізнає')
   end
-  if world.hide then
+  local text = world.classes[class] and 'це екран' or 'це екран, його вмісту в переліку немає'
+  if screen == 'GestureProfilesFragment' then
+    return text .. '. ' .. describe_active(world.gesture_profile)
+  elseif screen == 'VoiceProfilesFragment' then
+    return text .. '. ' .. describe_active(world.voice_profile)
+  end
+  return text
+end
+
+local function describe_text(world, item, about, value, is_default)
+  if item.labels and item.labels[value] then
+    return item.labels[value]
+  elseif about.kind == 'command' or world.titles[value] then
+    return describe_command(world, value)
+  elseif value == '' then
+    return about.kind == 'list' and 'нічого окремого не вибрано' or 'порожньо'
+  elseif about.kind == 'list' then
+    return shorten(value, MAX_TEXT) .. ' (так записано в SandFly)'
+  elseif world.hide and not is_default and not (tonumber(value) and tonumber(about.default)) then
+    -- Число, на місці якого типово теж число, — не текст користувача.
     return HIDDEN
   end
-  return value == '' and 'порожньо' or shorten(value, MAX_TEXT)
+  return shorten(value, MAX_TEXT)
 end
 
-local function describe_set(world, item, set)
-  local values = java.new(java.import('java.util.ArrayList'), set)
-  local shown, hidden = {}, false
-  for i = 0, integer(values:size()) - 1 do
-    local value = describe_text(world, item, tostring(values:get(i)))
-    if value == HIDDEN then
-      hidden = true
+local function describe_set(world, item, values)
+  local shown, hidden = {}, 0
+  for _, value in ipairs(values) do
+    local label = item.labels and item.labels[value] or (tonumber(value) or not world.hide) and value
+    if label then
+      shown[#shown + 1] = label
     else
-      shown[#shown + 1] = value
+      hidden = hidden + 1
     end
   end
   table.sort(shown)
-  if hidden then
-    shown[#shown + 1] = #shown > 0 and 'решту ' .. HIDDEN or HIDDEN
+  if hidden > 0 then
+    shown[#shown + 1] = #shown > 0 and 'ще ' .. hidden .. ' ' .. HIDDEN or 'вибрано ' .. hidden .. ', назви ' .. HIDDEN
   end
   return #shown > 0 and shorten(table.concat(shown, '; '), MAX_TEXT) or 'нічого не вибрано'
 end
 
+local function list_of(set)
+  local values = java.new(java.import('java.util.ArrayList'), set)
+  local list = {}
+  for i = 0, integer(values:size()) - 1 do
+    list[#list + 1] = tostring(values:get(i))
+  end
+  table.sort(list)
+  return list
+end
+
+-- profile_key — запис голосового профілю, який треба прочитати замість запису самого пункту.
+local function describe_setting(world, item, about, profile_key)
+  local slider = SLIDERS[item.key]
+  local default = slider and slider.default or about.default
+  local key = profile_key or slider and slider.key or RECORDS[item.key] or item.key
+  local value, state = read_value(world, key, default)
+  if state == 'closed' or (about.unsaved and state ~= 'saved' and not slider) then
+    return 'помічник цього не бачить, подивитися можна ' .. where(item)
+  elseif state == 'unknown' then
+    return about.kind and NOT_CHANGED or 'невідомо: це екран, кнопка або налаштування, якого ще не змінювали'
+  end
+
+  local kind, is_default, text = type(value), state == 'default' or value == default, nil
+  if slider then
+    is_default = is_default or tonumber(value) == tonumber(default)
+    text = math.floor(tonumber(value) * 100 / slider.full + 0.5) .. '%'
+  elseif kind == 'boolean' then
+    text = value and 'увімкнено' or 'вимкнено'
+  elseif kind == 'number' then
+    text = number_text(value) .. (about.kind == 'slider' and '%' or '')
+  elseif kind == 'string' then
+    text = describe_text(world, item, about, value, is_default)
+  else
+    local list = state == 'saved' and list_of(value) or value
+    is_default = is_default or default and table.concat(list, '\n') == table.concat(default, '\n')
+    text = describe_set(world, item, list)
+  end
+  return is_default and not profile_key and text .. ', типово' or text
+end
+
 local function describe_value(world, item)
   local key = item.key
-  if not key then
-    return 'значення не має: відкриває екран або виконує дію'
-  end
-  if is_secret(key) then
-    return 'ключ доступу або пароль, помічник його не читає'
-  end
-  local command = world.gestures[key]
-  if command then
-    if world.passed[key] then
-      return 'SandFly не обробляє цього жесту: ним прокручують вміст додатків'
+  if item.read then
+    return item.read()
+  elseif not key then
+    local screen = item.class:match('[^.]*$')
+    if not ONE_OF[screen] then
+      return 'значення не має: відкриває екран або виконує дію'
     end
-    return describe_command(world, command)
+    return chosen_option(world, screen) == item.title and 'вибрано' or 'не вибрано'
   end
-  local service, backup = world.sandfly.service, world.sandfly.backup
-  local full_key = tostring(backup:profileKeyOf(service, key))
-  if not backup:isProfileKey(service, full_key) then
-    return 'помічник не може прочитати цього значення'
+
+  local about = world.described and world.described[key] or {}
+  -- Перемикач чи вибір зі списку секретом бути не може, хоч би що було в назві.
+  if (not about.kind or about.kind == 'text' or about.kind == 'button') and is_secret(key) then
+    return 'ключ доступу або пароль, помічник його не читає'
+  elseif world.gestures[key] then
+    return describe_gesture(world, key)
+  elseif about.kind == 'screen' then
+    return describe_link(world, about.opens)
+  elseif TIMES[key] then
+    local minutes = tonumber((read_value(world, key)))
+    return minutes and string.format('%d:%02d', minutes // 60, minutes % 60) or NOT_CHANGED
+  elseif about.kind == 'button' then
+    return 'це кнопка. Якщо за нею щось вибирають, помічник цього не бачить'
   end
-  local value = backup:currentOrDefault(service, full_key)
-  if value == nil then
-    return item.choices and 'не змінювали, діє типове, а яке саме — невідомо'
-      or 'значення немає: це екран, кнопка або налаштування, якого ще не змінювали'
+
+  local text = describe_setting(world, item, about)
+  if world.voice_profile and VOICE_FIELDS[key] then
+    return describe_setting(world, item, about, world.voice_profile.prefix .. VOICE_FIELDS[key])
+      .. ', бо діє голосовий профіль ' .. world.voice_profile.name .. '. Без профілю: ' .. text
   end
-  local kind = type(value)
-  if kind == 'boolean' then
-    return value and 'увімкнено' or 'вимкнено'
-  elseif kind == 'number' then
-    return math.tointeger(value) and tostring(math.tointeger(value)) or string.format('%.6g', value)
-  elseif kind == 'string' then
-    return describe_text(world, item, value)
-  end
-  return describe_set(world, item, value)
+  return text
 end
 
 ---------------------------------------------------------------------------------------------------
@@ -518,9 +897,12 @@ local INSTRUCTIONS = [[
 Як працювати
 - Нижче є перелік екранів і пунктів налаштувань SandFly на телефоні цієї людини. У ньому лише назви з номерами, без значень.
 - Поточні значення, пояснення й варіанти показує read_settings. Викликай його щоразу, коли відповідь залежить від того, як щось налаштовано. Не вгадуй.
-- Команди SandFly і жести, на які їх призначено, шукає find_commands.
+- Команди SandFly, а також жести й клавіші гучності, на які їх призначено, шукає find_commands.
 - Спирайся лише на перелік і на те, що показали read_settings і find_commands. SandFly відрізняється від TalkBack та інших програм, тому не переноси сюди знань про них. Якщо чогось немає, прямо скажи, що не знаєш.
-- Комбінацій клавіш, власних меню, макросів і словників ти не бачиш. Коли питають про них, скажи про це й назви екран, де їх шукати, якщо він є в переліку.
+- Останній екран переліку, «Гучність телефону», — це гучність і режим звуку самого телефону, а не налаштування SandFly. Його теж показує read_settings.
+- «Типово» біля значення означає, що діє те, що встановила сама SandFly. «Так записано в SandFly» означає внутрішній запис, наприклад назву синтезатора com.google.android.tts. Якщо точно знаєш, що це, скажи звичайними словами, інакше наведи запис як є.
+- Комбінацій клавіш, власних меню, макросів, словників, жестів для окремих додатків та елементів, а також екранів, вмісту яких немає в переліку, ти не бачиш. Коли питають про них, скажи про це й назви екран, де їх шукати, якщо він є в переліку.
+- Коли read_settings каже, що значення не видно або його не вдалося прочитати, так і скажи й назви екран, де його подивитися. Не кажи, що людина чогось не міняла, якщо цього не сказав read_settings.
 - Змінювати налаштування ти не можеш. Якщо просять щось змінити, поясни, як зробити це самому: які екрани відкрити по черзі й що там вибрати.
 - Слово «приховано» означає, що людина не дозволила надсилати свої тексти. Не проси їх назвати. Якщо без них відповісти не можна, скажи, що для цього треба вимкнути «Не надсилати мої тексти» в налаштуваннях скрипту.
 
@@ -537,12 +919,12 @@ local INSTRUCTIONS = [[
 local TOOLS = {
   {
     name = 'read_settings',
-    description = 'Показує поточні значення налаштувань SandFly, пояснення до них і можливі варіанти. Викликай, коли питають, як щось налаштовано, що означає налаштування, які в нього варіанти або що робить жест. За один раз запитуй усе потрібне: окремі пункти за номерами й цілі екрани за номерами екранів. Щоб побачити дії всіх жестів або знайти вільні, запитай усі екрани з жестами.',
+    description = 'Показує поточні значення налаштувань SandFly, пояснення до них і можливі варіанти, а також гучність телефону. Викликай, коли питають, як щось налаштовано, що означає налаштування, які в нього варіанти, що робить жест або яка де гучність. За один раз запитуй усе потрібне: окремі пункти за номерами й цілі екрани за номерами екранів. Щоб побачити дії всіх жестів або знайти вільні, запитай усі екрани з жестами.',
     schema = '{"type":"object","properties":{"settings":{"type":"array","items":{"type":"integer"},"description":"Номери пунктів із переліку"},"screens":{"type":"array","items":{"type":"integer"},"description":"Номери екранів із переліку. Покаже всі пункти цих екранів"}}}',
   },
   {
     name = 'find_commands',
-    description = 'Шукає команди SandFly за словами з їхніх назв і показує, на які жести призначено кожну. Викликай, коли питають, яким жестом щось зробити або чи вміє SandFly якусь дію. Якщо нічого не знайшлося, спробуй інші слова: у відповіді будуть назви категорій, і категорію можна запитати цілком.',
+    description = 'Шукає команди SandFly за словами з їхніх назв і показує, на які жести й клавіші гучності призначено кожну. Викликай, коли питають, яким жестом щось зробити або чи вміє SandFly якусь дію. Якщо нічого не знайшлося, спробуй інші слова: у відповіді будуть назви категорій, і категорію можна запитати цілком.',
     schema = '{"type":"object","properties":{"query":{"type":"string","description":"Слова з назви команди тією мовою, якою написано перелік, або точна назва категорії"}},"required":["query"]}',
   },
 }
@@ -683,9 +1065,9 @@ function HANDLERS.find_commands(world, input)
   local lines = {}
   for i = 1, math.min(#found, MAX_COMMANDS) do
     local command = found[i].command
-    local gestures = world.assigned[command.id]
+    local places = world.assigned[command.id]
     lines[i] = command.title .. ' (' .. command.category .. '): '
-      .. (gestures and table.concat(gestures, '; ') or 'жесту немає') .. '.'
+      .. (places and table.concat(places, '; ') or 'ні жесту, ні клавіші гучності немає') .. '.'
   end
   if #found > MAX_COMMANDS then
     lines[#lines + 1] = 'Показано ' .. MAX_COMMANDS .. ' із ' .. #found .. '. Уточни запит.'
@@ -707,7 +1089,7 @@ local function run_calls(world, calls)
       ok, answer = pcall(handler, world, type(call.input) == 'table' and call.input or {})
     end
     if ok then
-      result.text = answer
+      result.text = table.concat({ answer, table.unpack(world.troubles) }, '\n')
     else
       result.failed = true
       if type(answer) == 'table' and answer.user then
