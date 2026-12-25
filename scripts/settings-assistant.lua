@@ -1,4 +1,4 @@
--- Помічник налаштувань: відповідає на питання про налаштування SandFly за допомогою ШІ.
+-- Помічник налаштувань: відповідає на питання про налаштування SandFly за допомогою ШІ і змінює їх.
 -- Copyright (C) 2026 Ruslan Iskov
 --
 -- This program is free software: you can redistribute it and/or modify
@@ -17,9 +17,9 @@
 local manifest = {
   id = 'axygen.settings-assistant',
   name = 'Помічник налаштувань',
-  version = '2026.12.24.3',
+  version = '2026.12.25',
   author = 'Ruslan Iskov',
-  description = 'Відповідає на питання про налаштування, жести й команди SandFly за допомогою ШІ. Нічого не змінює. Потрібні власний ключ Claude або Gemini і збірка SandFly 5164 або новіша.',
+  description = 'Відповідає на питання про налаштування, жести й команди SandFly за допомогою ШІ. Якщо дозволити, змінює їх, а також меню й макроси: щоразу спершу питає згоди. Потрібні власний ключ Claude або Gemini і збірка SandFly 5164 або новіша.',
   homepage = 'https://github.com/ruslan-rv-ua/axygen-sandfly/blob/main/scripts/settings-assistant.md',
   minApiVersion = 6,
   testedApiVersion = 10,
@@ -27,7 +27,7 @@ local manifest = {
   onDemand = true,
   -- speech: говорити. dialogs: вікно з питанням і відповіддю. network: запити до Claude або Gemini.
   -- clipboard: кнопка, яка копіює питання й відповідь.
-  -- java: прочитати налаштування SandFly. У sf цього немає.
+  -- java: прочитати і змінити налаштування SandFly. У sf цього немає.
   permissions = { 'speech', 'dialogs', 'network', 'clipboard', 'java' },
   settings = {
     {
@@ -79,12 +79,20 @@ local manifest = {
       key = 'hideTexts',
       type = 'switch',
       title = 'Не надсилати мої тексти',
-      summary = 'ШІ бачить перемикачі, числа, жести й вибір із готових списків. Введених вами текстів і назв ваших макросів, меню, профілів та скриптів він не бачить.',
+      summary = 'ШІ бачить перемикачі, числа, жести й вибір із готових списків. Введених вами текстів і назв ваших макросів, меню, профілів та скриптів він не бачить, тому й змінити їх не може.',
       default = true,
+    },
+    {
+      key = 'allowChanges',
+      type = 'switch',
+      title = 'Дозволити зміни',
+      summary = 'На ваше прохання помічник змінює налаштування, жести, меню й макроси. Перед кожною зміною він показує її і питає згоди.',
+      default = false,
     },
   },
   commands = {
     { id = 'open', title = 'Відкрити' },
+    { id = 'undo', title = 'Скасувати останню зміну' },
   },
 }
 
@@ -105,6 +113,9 @@ local MAX_DETAILED = 40 -- до скількох із них додавати п
 local MAX_COMMANDS = 80
 local MAX_TEXT = 1000
 local MAX_LINES = 38 -- у вікні SandFly разом до 50 частин
+local MAX_REQUEST_LINES = 48 -- те саме у вікні, яке питає згоди
+local MAX_REQUEST = 20000 -- довшого тексту у вікні SandFly не показує до кінця
+local MAX_HISTORY = 10 -- скільки змін можна скасувати
 
 ---------------------------------------------------------------------------------------------------
 -- Дрібниці
@@ -159,12 +170,36 @@ local function text_of(value)
   return text ~= '' and text or nil
 end
 
+local CUT = '… (обрізано)'
+
+local function append(list, more)
+  table.move(more, 1, #more, #list + 1, list)
+end
+
 local function shorten(text, limit)
   local length = utf8.len(text)
   if not length or length <= limit then
     return text
   end
-  return text:sub(1, utf8.offset(text, limit + 1) - 1) .. '… (обрізано)'
+  return text:sub(1, utf8.offset(text, limit + 1) - 1) .. CUT
+end
+
+-- Чи однакові значення, зокрема списки й таблиці.
+local function equal(a, b)
+  if a == b or type(a) ~= 'table' or type(b) ~= 'table' then
+    return a == b
+  end
+  for key, value in pairs(a) do
+    if not equal(value, b[key]) then
+      return false
+    end
+  end
+  for key in pairs(b) do
+    if a[key] == nil then
+      return false
+    end
+  end
+  return true
 end
 
 -- string.lower не змінює кирилиці.
@@ -458,22 +493,63 @@ local function read_descriptions(sandfly)
   return described
 end
 
+-- Значення з Java, з яким зручно працювати в Lua: набір стає впорядкованим списком, 5.0 — числом 5.
+local function from_java(value)
+  if type(value) == 'number' then
+    return math.tointeger(value) or value
+  elseif value == nil or type(value) == 'string' or type(value) == 'boolean' then
+    return value
+  end
+  local values = java.new(java.import('java.util.ArrayList'), value)
+  local list = {}
+  for i = 0, integer(values:size()) - 1 do
+    list[#list + 1] = tostring(values:get(i))
+  end
+  table.sort(list)
+  return list
+end
+
+-- Повна назва запису: разом із файлом, де він лежить.
+local function full_key(world, key)
+  return tostring(world.sandfly.backup:profileKeyOf(world.sandfly.service, key))
+end
+
+local function read_record(sandfly, key)
+  return from_java(sandfly.backup:readProfileValue(sandfly.service, key))
+end
+
 -- Читає запис SandFly. Друге повернене значення каже, що це: saved — збережене, default — типове,
 -- unknown — не змінювали, а типового скрипт не знає, closed — SandFly не дає цього прочитати.
+-- world.planned — ще не зроблені зміни { [повна назва] = { new } }: так запит показує, що стане.
 local function read_value(world, key, default)
   local service, backup = world.sandfly.service, world.sandfly.backup
-  local full_key = tostring(backup:profileKeyOf(service, key))
-  local value = backup:readProfileValue(service, full_key)
+  local name = full_key(world, key)
+  local planned = world.planned and world.planned[name]
+  local value
+  if planned then
+    value = planned.new
+  else
+    value = read_record(world.sandfly, name)
+  end
   if value ~= nil then
     return value, 'saved'
   end
-  if default == nil then
-    default = backup:currentOrDefault(service, full_key)
+  if default == nil and not planned then
+    default = from_java(backup:currentOrDefault(service, name))
   end
   if default ~= nil then
     return default, 'default'
   end
-  return nil, backup:isProfileKey(service, full_key) and 'unknown' or 'closed'
+  return nil, backup:isProfileKey(service, name) and 'unknown' or 'closed'
+end
+
+-- Запис, у якому SandFly тримає список: макроси, власні меню, профілі жестів.
+local function read_list(world, key)
+  return json.decode((read_value(world, key, '[]')))
+end
+
+local function preferences(sandfly)
+  return java.import(ROOT .. 'utils.SharedPreferencesUtils'):getSharedPreferences(sandfly.service)
 end
 
 -- Дії всіх жестів у вибраній розкладці й наборі: { [ключ жесту] = команда }.
@@ -491,11 +567,10 @@ local function read_passed_gestures(sandfly)
   if not java.import(ROOT .. 'utils.FeatureSupport'):isMultiFingerGestureSupported() then
     return {}
   end
-  local service = sandfly.service
-  local prefs = java.import(ROOT .. 'utils.SharedPreferencesUtils'):getSharedPreferences(service)
-  if java.import(ROOT .. 'screenreader.gesture.GestureLayout'):handlesTwoFingerSwipes(prefs) then
+  if java.import(ROOT .. 'screenreader.gesture.GestureLayout'):handlesTwoFingerSwipes(preferences(sandfly)) then
     return {}
   end
+  local service = sandfly.service
   local resources = service:getResources()
   local id = integer(resources:getIdentifier('pref_2finger_pass_through_shortcut_keys', 'array', service:getPackageName()))
   local passed = {}
@@ -519,29 +594,21 @@ local function read_volume_keys(world)
   return commands
 end
 
-local function profile_name(world, name)
-  return world.hide and 'з прихованою назвою' or '«' .. name .. '»'
-end
-
--- Профіль жестів, який зараз діє: { name, gestures }, або false. Його команди важливіші за екран «Жести».
+-- Профіль жестів, який зараз діє: { id, name, gestures }, або false. Його команди важливіші за екран «Жести».
 local function read_gesture_profile(world)
   local id = read_value(world, 'pref_gesture_profile', '')
   if id == '' then
     return false
   end
-  for _, profile in ipairs(json.decode((read_value(world, 'pref_gesture_profiles', '[]')))) do
+  for _, profile in ipairs(read_list(world, 'pref_gesture_profiles')) do
     if profile.id == id then
-      local known = world.hide and SANDFLY_PROFILES[id]
-      return {
-        name = known and '«' .. known .. '»' or profile_name(world, profile.name or id),
-        gestures = profile.gestures or {},
-      }
+      return { id = id, name = profile.name or id, gestures = profile.gestures or {} }
     end
   end
   return false
 end
 
--- Голосовий профіль, який зараз діє: { name, prefix }, або false. prefix — початок назв його записів.
+-- Голосовий профіль, який зараз діє: { id, name, prefix }, або false. prefix — початок назв його записів.
 local function read_voice_profile(world)
   local id = read_value(world, 'pref_voice_profile', '')
   local ids = ',' .. read_value(world, 'pref_voice_profile_ids', '') .. ','
@@ -549,7 +616,7 @@ local function read_voice_profile(world)
     return false
   end
   local prefix = 'pref_voice_profile_' .. id .. '_'
-  return { name = profile_name(world, (read_value(world, prefix .. 'name', ''))), prefix = prefix }
+  return { id = id, name = read_value(world, prefix .. 'name', ''), prefix = prefix }
 end
 
 -- Команди SandFly та їхні назви. Із hide пропускає ті, які створив користувач: макроси, меню,
@@ -642,12 +709,14 @@ local SECRETS = { 'api_key', 'channel_key', 'password', 'passwd', 'passphrase', 
 
 local NOT_CHANGED = 'не змінювали, типове визначає сама SandFly'
 
--- Повзунки, які тримають своє значення під іншою назвою. full — скільки там записано, коли це 100%.
+-- Повзунки. key — запис, де лежить значення: у більшості він має іншу назву, ніж пункт. full — скільки
+-- там записано, коли це 100%. min і max — межі у відсотках. number — записано числом, а не текстом.
 local SLIDERS = {
-  pref_speech_volume_seekbar_key_int = { key = 'pref_speech_volume', full = 100, default = '100' },
-  pref_speech_rate_seekbar_key_int = { key = 'pref_rate_volume', full = 1, default = '1.0' },
-  pref_speech_pitch_seekbar_key_int = { key = 'pref_pitch_volume', full = 1, default = '1.0' },
-  pref_soundback_volume_seekbar_int = { key = 'pref_soundback_volume', full = 100, default = '50' },
+  pref_speech_volume_seekbar_key_int = { key = 'pref_speech_volume', full = 100, default = '100', min = 1, max = 100 },
+  pref_speech_rate_seekbar_key_int = { key = 'pref_rate_volume', full = 1, default = '1.0', min = 10, max = 600 },
+  pref_speech_pitch_seekbar_key_int = { key = 'pref_pitch_volume', full = 1, default = '1.0', min = 20, max = 200 },
+  pref_soundback_volume_seekbar_int = { key = 'pref_soundback_volume', full = 100, default = '50', min = 5, max = 100 },
+  pref_vibration_strength = { key = 'pref_vibration_strength', full = 100, default = 100, min = 1, max = 200, number = true },
 }
 
 -- Перемикач, який лише показує стан. Записано його під іншою назвою.
@@ -712,6 +781,14 @@ local function where(item)
   return #item.path > 0 and 'на екрані «' .. table.concat(item.path, '», «') .. '»' or 'на головному екрані налаштувань'
 end
 
+local function profile_name(world, profile)
+  local name = profile.name
+  if world.hide then
+    name = SANDFLY_PROFILES[profile.id]
+  end
+  return name and '«' .. name .. '»' or 'з прихованою назвою'
+end
+
 local function number_text(value)
   return math.tointeger(value) and tostring(math.tointeger(value)) or string.format('%.6g', value)
 end
@@ -737,32 +814,41 @@ local function describe_gesture(world, key)
   if not special then
     return describe_command(world, usual)
   end
-  return describe_command(world, special) .. ', бо діє профіль жестів ' .. world.gesture_profile.name
+  return describe_command(world, special) .. ', бо діє профіль жестів ' .. profile_name(world, world.gesture_profile)
     .. '. Без профілю: ' .. describe_command(world, usual)
+end
+
+-- Варіанти екрана з ONE_OF: { title, value }.
+local function options_of(world, screen)
+  local one_of = ONE_OF[screen]
+  local resources = world.sandfly.service:getResources()
+  local options = java.import(ROOT .. 'screenreader.preference.base.' .. screen .. '$' .. one_of.options):values()
+  local list = {}
+  for i = 1, #options do
+    local value = integer(options[i][one_of.value](options[i]))
+    if one_of.resource then
+      value = from_java(resources[one_of.resource](resources, value))
+    end
+    list[i] = { title = text_of(resources:getString(integer(options[i]:getTitleId()))), value = value }
+  end
+  return list
 end
 
 -- Напис варіанта, який вибрано на екрані з ONE_OF, або nil, якщо записаного немає серед варіантів.
 local function chosen_option(world, screen)
-  local one_of = ONE_OF[screen]
-  local resources = world.sandfly.service:getResources()
-  local saved = read_value(world, one_of.key, one_of.default)
-  local options = java.import(ROOT .. 'screenreader.preference.base.' .. screen .. '$' .. one_of.options):values()
-  for i = 1, #options do
-    local value = integer(options[i][one_of.value](options[i]))
-    if one_of.resource then
-      value = resources[one_of.resource](resources, value)
-    end
-    if saved == nil or tostring(value) == tostring(saved) then
-      return text_of(resources:getString(integer(options[i]:getTitleId())))
+  local saved = read_value(world, ONE_OF[screen].key, ONE_OF[screen].default)
+  for _, option in ipairs(options_of(world, screen)) do
+    if saved == nil or tostring(option.value) == tostring(saved) then
+      return option.title
     end
   end
 end
 
-local function describe_active(profile)
+local function describe_active(world, profile)
   if profile == nil then
     return 'Чи діє зараз якийсь профіль, дізнатися не вдалося'
   end
-  return profile and 'Зараз діє профіль ' .. profile.name or 'Зараз жоден профіль не діє'
+  return profile and 'Зараз діє профіль ' .. profile_name(world, profile) or 'Зараз жоден профіль не діє'
 end
 
 local function describe_link(world, class)
@@ -773,9 +859,9 @@ local function describe_link(world, class)
   end
   local text = world.classes[class] and 'це екран' or 'це екран, його вмісту в переліку немає'
   if screen == 'GestureProfilesFragment' then
-    return text .. '. ' .. describe_active(world.gesture_profile)
+    return text .. '. ' .. describe_active(world, world.gesture_profile)
   elseif screen == 'VoiceProfilesFragment' then
-    return text .. '. ' .. describe_active(world.voice_profile)
+    return text .. '. ' .. describe_active(world, world.voice_profile)
   end
   return text
 end
@@ -813,16 +899,6 @@ local function describe_set(world, item, values)
   return #shown > 0 and shorten(table.concat(shown, '; '), MAX_TEXT) or 'нічого не вибрано'
 end
 
-local function list_of(set)
-  local values = java.new(java.import('java.util.ArrayList'), set)
-  local list = {}
-  for i = 0, integer(values:size()) - 1 do
-    list[#list + 1] = tostring(values:get(i))
-  end
-  table.sort(list)
-  return list
-end
-
 -- profile_key — запис голосового профілю, який треба прочитати замість запису самого пункту.
 local function describe_setting(world, item, about, profile_key)
   local slider = SLIDERS[item.key]
@@ -846,11 +922,11 @@ local function describe_setting(world, item, about, profile_key)
   elseif kind == 'string' then
     text = describe_text(world, item, about, value, is_default)
   else
-    local list = state == 'saved' and list_of(value) or value
-    is_default = is_default or default and table.concat(list, '\n') == table.concat(default, '\n')
-    text = describe_set(world, item, list)
+    is_default = is_default or equal(value, default)
+    text = describe_set(world, item, value)
   end
-  return is_default and not profile_key and text .. ', типово' or text
+  -- У запиті на згоду «типово» лише заважало б порівнювати старе й нове.
+  return is_default and not profile_key and not world.planned and text .. ', типово' or text
 end
 
 local function describe_value(world, item)
@@ -883,14 +959,935 @@ local function describe_value(world, item)
   local text = describe_setting(world, item, about)
   if world.voice_profile and VOICE_FIELDS[key] then
     return describe_setting(world, item, about, world.voice_profile.prefix .. VOICE_FIELDS[key])
-      .. ', бо діє голосовий профіль ' .. world.voice_profile.name .. '. Без профілю: ' .. text
+      .. ', бо діє голосовий профіль ' .. profile_name(world, world.voice_profile) .. '. Без профілю: ' .. text
   end
   return text
 end
 
 ---------------------------------------------------------------------------------------------------
--- Що ШІ може запитати в скрипту
+-- Зміна налаштувань
+--
+-- Хоч би що мінялося, налаштування, жест, меню чи макрос, зміна — це перелік записів SandFly
+-- { key, old, new }. nil означає, що запису немає. Тому записує і скасовує все той самий код.
 
+local UNCHECKED = 'Це значення скрипт перевірити не може.'
+
+-- Що людина має змінити сама: екран SandFly робить при цьому більше, ніж записує значення.
+local BY_HAND = {
+  pref_gesture_layout = 'разом із набором міняються дії відразу всіх жестів',
+  pref_gesture_set_key = 'разом із набором міняються дії відразу всіх жестів',
+  pref_volume_keys_screen_off = 'SandFly має спершу отримати дозвіл Shizuku',
+  pref_detailed_image_description_key = 'SandFly має спершу спитати згоди на роботу з Gemini',
+}
+local SCREENS_BY_HAND = {
+  DeveloperPrefFragment = 'це налаштування розробника',
+  FocusDelayPrefFragment = 'разом із затримкою міняється й активація дотиком',
+}
+
+local function to_java(value)
+  if type(value) == 'table' then
+    local set = java.new(java.import('java.util.HashSet'))
+    for _, text in ipairs(value) do
+      set:add(text)
+    end
+    return set
+  elseif math.type(value) == 'integer' then
+    -- Звичайне число з Lua дійшло б до SandFly дробовим, і вона його не записала б.
+    return java.new(java.import('java.lang.Integer'), value)
+  end
+  return value
+end
+
+-- План змін. before і after — це world для людини: у них нічого не приховано, а в after видно ще й
+-- заплановане.
+local function new_plan(world)
+  local function view(fields)
+    fields.hide, fields.planned = false, {}
+    return setmetatable(fields, { __index = world })
+  end
+  local function extended(values)
+    return setmetatable({}, { __index = values })
+  end
+  local after = view({ gestures = extended(world.gestures), titles = extended(world.titles) })
+  local profile = world.gesture_profile
+  if profile then
+    after.gesture_profile = { id = profile.id, name = profile.name, gestures = extended(profile.gestures) }
+  end
+  return { world = world, before = view({}), after = after, records = {}, changes = {}, problems = {}, seen = {} }
+end
+
+-- offered — це варіант із готового списку SandFly. Його не звіряємо: слова на місці числа, наприклад
+-- «Доки SandFly не зупиниться» замість «5 хвилин», ця перевірка SandFly не пропустила б.
+local function put(plan, key, value, offered)
+  local sandfly = plan.world.sandfly
+  if value ~= nil and not offered and not sandfly.backup:canSetProfileValue(sandfly.service, key, to_java(value)) then
+    sf.log.warn('SandFly не приймає значення для ' .. key)
+    fail('SandFly не приймає такого значення.')
+  end
+  local record = plan.after.planned[key]
+  if not record then
+    record = { key = key, old = read_record(sandfly, key) }
+    plan.after.planned[key] = record
+    plan.records[#plan.records + 1] = record
+  end
+  record.new = value
+end
+
+-- Зміна для запиту: { title, place, old, new, key, note }. key — запис, за яким видно, чи вона вдалася.
+-- place — кінець назви. Він окремо, бо в ньому назва профілю, меню чи макросу, а це текст людини.
+-- Додавати її треба до кожного put: без згоди людини нічого не записуємо.
+local function add_change(plan, change)
+  plan.changes[#plan.changes + 1] = change
+end
+
+-- Виконує частину плану. Помилки збирає, щоб ШІ виправив усі відразу.
+local function attempt(plan, name, action, ...)
+  local ok, err = pcall(action, plan, ...)
+  if not ok then
+    if type(err) ~= 'table' or not err.user then
+      error(err, 0)
+    end
+    plan.problems[#plan.problems + 1] = name .. ': ' .. err.user
+  end
+end
+
+-- Внутрішнє ім'я команди. Макрос і меню можна назвати за назвою, додаток — за пакетом.
+local function parse_command(world, text)
+  local service = world.sandfly.service
+  local kind, name = text:match('^([%u_]+):(.+)$')
+  if kind == 'MACRO' or kind == 'MENU' then
+    local found
+    for _, entry in ipairs(read_list(world, kind == 'MACRO' and 'pref_macros' or 'pref_custom_menus')) do
+      if entry.id == name then
+        return text
+      elseif simplify(entry.name) == simplify(name) then
+        if found then
+          fail('назву «' .. name .. '» мають кілька макросів або меню. Який із них потрібен, скрипт не знає.')
+        end
+        found = kind .. ':' .. entry.id
+      end
+    end
+    if found then
+      return found
+    end
+  elseif kind == 'OPEN_APP' and not name:find('/', 1, true) then
+    local intent = service:getPackageManager():getLaunchIntentForPackage(name)
+    if not intent then
+      fail('додатка ' .. name .. ' на телефоні немає.')
+    end
+    return 'OPEN_APP:' .. tostring(intent:getComponent():flattenToString())
+  elseif text == 'UNASSIGNED' or world.titles[text] or world.sandfly.commands:label(service, text) then
+    return text
+  end
+  fail('команди «' .. text .. '» немає. Внутрішні імена команд показує find_commands.')
+end
+
+-- Пункти, які SandFly сама має для свого меню: { command, key }. key — перемикач пункту на екрані
+-- «Меню SandFly».
+local function menu_rows(world)
+  local service, list = world.sandfly.service, {}
+  local rows = java.import(ROOT .. 'screenreader.commands.MenuCommands'):rows(service)
+  for i = 0, integer(rows:size()) - 1 do
+    local row = rows:get(i)
+    local id = integer(row:getShowKey())
+    list[i + 1] = { command = tostring(row:getValue()), key = id ~= 0 and tostring(service:getString(id)) or nil }
+  end
+  return list
+end
+
+-- Записане значення варіанта з такою назвою.
+local function value_of(labels, name)
+  local found
+  for value, label in pairs(labels) do
+    if simplify(label) == simplify(name) then
+      if found then
+        fail('варіантів із назвою «' .. name .. '» кілька. Який із них потрібен, скрипт не знає.')
+      end
+      found = value
+    end
+  end
+  return found or fail('варіанта «' .. name .. '» немає. Усі варіанти показує read_settings.')
+end
+
+-- Перетворює слова ШІ на значення, яке записує SandFly. nil — повернути типове. Друге повернене
+-- значення — true, якщо перевірити його скрипт не може. current — нинішнє значення.
+local function parse_value(world, item, about, text, current)
+  local word, kind, slider = simplify(text), about.kind, SLIDERS[item.key]
+  if utf8.len(text) and utf8.len(text) > MAX_TEXT then
+    fail('значення задовге, можна до ' .. MAX_TEXT .. ' знаків.')
+  elseif word == 'типово' then
+    return nil
+  elseif kind == 'switch' then
+    if word ~= 'увімкнено' and word ~= 'вимкнено' then
+      fail('value має бути «увімкнено» або «вимкнено».')
+    end
+    return word == 'увімкнено'
+  elseif slider then
+    local percent = math.tointeger(tonumber((word:gsub(' *%%$', ''))))
+    if not percent or percent < slider.min or percent > slider.max then
+      fail('value має бути цілим числом від ' .. slider.min .. ' до ' .. slider.max .. ', у відсотках.')
+    end
+    return slider.number and percent or slider.full == 1 and tostring(percent / 100) or tostring(percent)
+  elseif TIMES[item.key] then
+    local hours, minutes = word:match('^(%d%d?):(%d%d)$')
+    if not hours or tonumber(hours) > 23 or tonumber(minutes) > 59 then
+      fail('value має бути часом від 0:00 до 23:59.')
+    end
+    return math.tointeger(hours * 60 + minutes)
+  elseif kind == 'command' then
+    return parse_command(world, text)
+  elseif kind == 'multi' then
+    local values, kept, seen = {}, {}, {}
+    for _, value in ipairs(current or {}) do
+      kept[value] = true
+    end
+    for name in (text .. ';'):gmatch('%s*(.-)%s*;') do
+      local value = name ~= '' and ((kept[name] or not item.labels) and name or value_of(item.labels, name))
+      if value and not seen[value] then
+        seen[value] = true
+        values[#values + 1] = value
+      end
+    end
+    table.sort(values)
+    return values, not item.labels
+  elseif kind == 'list' and item.labels then
+    return value_of(item.labels, text)
+  elseif kind == 'list' or kind == 'text' then
+    return text, true
+  end
+  fail('скрипт не знає меж цього повзунка.')
+end
+
+-- Назва запису, де SandFly тримає команду жесту у вибраній розкладці й наборі.
+local function gesture_record(world, key)
+  local prefs = preferences(world.sandfly)
+  local set = java.import(ROOT .. 'screenreader.commands.CommandBindings'):gestureSet(world.sandfly.service, prefs)
+  key = java.import(ROOT .. 'screenreader.gesture.GestureLayout'):key(prefs, key)
+  return tostring(java.import(ROOT .. 'screenreader.gesture.GestureShortcutMapping'):getPrefKeyWithGestureSet(key, set))
+end
+
+-- Поки діє профіль жестів, міняти треба його: команди з екрана «Жести» тоді не діють.
+local function plan_gesture(plan, item, text)
+  local world, after, key = plan.world, plan.after, item.key
+  local profile = after.gesture_profile
+  if profile == nil then
+    fail('не вдалося дізнатися, чи діє профіль жестів, тому міняти жест не можна.')
+  elseif simplify(text) == 'типово' then
+    fail('типової дії жесту скрипт не знає. Назви команду, яка має там бути.')
+  end
+  local command = parse_command(after, text)
+  local usual, special = gesture_commands(after, key)
+  local change = {
+    title = table.concat(item.path, ', ') .. ', ' .. item.title,
+    old = describe_command(plan.before, special or usual),
+    new = describe_command(after, command),
+  }
+  if profile then
+    change.place = ', у профілі жестів ' .. profile_name(after, profile)
+    change.key = full_key(world, 'pref_gesture_profiles')
+  else
+    change.key = full_key(world, gesture_record(world, key))
+  end
+  if command == (special or usual) then
+    return
+  end
+  add_change(plan, change)
+  if profile then
+    profile.gestures[key] = command
+    local list = read_list(after, 'pref_gesture_profiles')
+    for _, entry in ipairs(list) do
+      if entry.id == profile.id then
+        entry.gestures = entry.gestures or {}
+        entry.gestures[key] = command
+      end
+    end
+    put(plan, change.key, json.encode(list))
+  else
+    after.gestures[key] = command
+    put(plan, change.key, command)
+  end
+end
+
+-- Вибір одного варіанта з кількох: у переліку кожен із них — окремий пункт.
+local function plan_option(plan, item, text)
+  if simplify(text) ~= 'вибрано' then
+    fail('щоб вибрати цей варіант, value має бути «вибрано».')
+  end
+  local screen = item.class:match('[^.]*$')
+  local change = { title = table.concat(item.path, ', '), key = full_key(plan.world, ONE_OF[screen].key) }
+  change.old = chosen_option(plan.before, screen) or 'щось інше'
+  if change.old == item.title then
+    return
+  end
+  for _, option in ipairs(options_of(plan.world, screen)) do
+    if option.title == item.title then
+      put(plan, change.key, ONE_OF[screen].resource == 'getColor' and option.value or tostring(option.value))
+      change.new = chosen_option(plan.after, screen)
+      return add_change(plan, change)
+    end
+  end
+  fail('скрипт не знає такого варіанта.')
+end
+
+-- Поки діє голосовий профіль, його налаштування мовлення важливіші, тому міняти треба їх.
+local function plan_setting(plan, item, about, text)
+  local world, key = plan.world, item.key
+  local voice = VOICE_FIELDS[key] and world.voice_profile
+  if voice == nil and VOICE_FIELDS[key] then
+    fail('не вдалося дізнатися, чи діє голосовий профіль, тому міняти це не можна.')
+  end
+  local profile_key = voice and voice.prefix .. VOICE_FIELDS[key] or nil
+  local function show(view)
+    return TIMES[key] and describe_value(view, item) or describe_setting(view, item, about, profile_key)
+  end
+  -- Те, що ШІ бачить не повністю, він замінив би неповним, і решта пропала б.
+  if about.kind == 'text' or about.kind == 'multi' then
+    local seen = show(world)
+    if seen:find(CUT, 1, true) then
+      fail('значення задовге, ти бачиш не все. Людина може змінити його сама ' .. where(item) .. '.')
+    elseif world.hide and seen:find(HIDDEN, 1, true) then
+      fail('це текст людини, і його приховано. Щоб ти міг його змінити, треба вимкнути «Не надсилати мої тексти» в налаштуваннях скрипту.')
+    end
+  end
+
+  local record = full_key(world, profile_key or SLIDERS[key] and SLIDERS[key].key or key)
+  local value, unchecked = parse_value(plan.after, item, about, text, read_record(world.sandfly, record))
+  local change = {
+    title = (#item.path > 0 and table.concat(item.path, ', ') .. ', ' or '') .. item.title,
+    place = voice and ', у голосовому профілі ' .. profile_name(plan.after, voice) or nil,
+    old = show(plan.before),
+    new = show(setmetatable({ planned = { [record] = { new = value } } }, { __index = plan.after })),
+    key = record,
+    note = unchecked and UNCHECKED or nil,
+  }
+  if change.old == change.new then
+    return
+  end
+  put(plan, record, value, about.kind == 'list' and item.labels)
+  if key == 'pref_tts_engine' then
+    -- Мова й голос були для старого синтезатора. Екран SandFly скидає їх так само.
+    change.note = (unchecked and UNCHECKED .. ' ' or '') .. 'Разом із синтезатором скидаються мова й голос.'
+    for _, other in ipairs({ 'pref_tts_language', 'pref_tts_voice' }) do
+      local name = full_key(world, voice and voice.prefix .. VOICE_FIELDS[other] or other)
+      if not plan.after.planned[name] then
+        put(plan, name, nil)
+      end
+    end
+  end
+  add_change(plan, change)
+end
+
+-- Чому скрипт не міняє цього пункту, або nil, якщо міняє.
+local function refusal(world, item, screen, about)
+  local key = item.key
+  local is_plain = not about.kind or about.kind == 'button' or about.kind == 'screen'
+  if SCREENS_BY_HAND[screen] then
+    return SCREENS_BY_HAND[screen]
+  elseif not key then
+    return not ONE_OF[screen] and 'це екран або кнопка' or nil
+  elseif BY_HAND[key] then
+    return BY_HAND[key]
+  elseif world.gestures[key] then
+    return world.passed[key] and 'SandFly не обробляє цього жесту: ним прокручують вміст додатків' or nil
+  elseif (is_plain or about.kind == 'text') and is_secret(key) then
+    return 'це ключ доступу або пароль'
+  elseif is_plain and not TIMES[key] then
+    return 'це екран, кнопка або пункт, якого скрипт не знає'
+  elseif about.unsaved and not SLIDERS[key]
+      or not world.sandfly.backup:isProfileKey(world.sandfly.service, full_key(world, key)) then
+    return 'SandFly не дає скриптам його змінити'
+  end
+end
+
+local function plan_item(plan, item, text)
+  local world, key = plan.world, item.key
+  local screen = (item.class or ''):match('[^.]*$')
+  local about = key and world.described and world.described[key] or {}
+  if item.read then
+    fail('гучності й режиму звуку самого телефону помічник не міняє.')
+  end
+  local reason = refusal(world, item, screen, about)
+  if reason then
+    fail('скрипт цього не міняє, бо ' .. reason .. '. Людина може зробити це сама ' .. where(item) .. '.')
+  end
+  if screen == 'CommandMenuFragment' and about.kind == 'switch' then
+    -- Ці перемикачі лише показують, що є в меню SandFly.
+    for _, row in ipairs(menu_rows(world)) do
+      if row.key == key then
+        fail('це пункт меню SandFly, тому міняй саме меню: прочитай його через read_menus і передай у menus.')
+      end
+    end
+  end
+  -- Варіанти з одного екрана не мають ключа, а запис у них спільний.
+  if plan.seen[key or screen] then
+    fail('його названо двічі.')
+  end
+  plan.seen[key or screen] = true
+  if not key then
+    plan_option(plan, item, text)
+  elseif world.gestures[key] then
+    plan_gesture(plan, item, text)
+  else
+    plan_setting(plan, item, about, text)
+  end
+end
+
+-- Без жестів для наступного й попереднього елемента телефоном не можна користуватися.
+local function check_navigation(plan)
+  local function has(view, command)
+    for _, item in ipairs(plan.world.items) do
+      if item.key and plan.world.gestures[item.key] and not plan.world.passed[item.key] then
+        local usual, special = gesture_commands(view, item.key)
+        if (special or usual) == command then
+          return true
+        end
+      end
+    end
+    return false
+  end
+  for command, name in pairs({ NEXT = 'наступного', PREVIOUS = 'попереднього' }) do
+    if has(plan.before, command) and not has(plan.after, command) then
+      fail('Нічого не змінено: зник би останній жест для ' .. name
+        .. ' елемента, а без нього телефоном не можна користуватися. Спершу треба призначити цю дію на інший жест.')
+    end
+  end
+end
+
+---------------------------------------------------------------------------------------------------
+-- Меню й макроси
+
+local READ_AGAIN = 'номери меню застаріли, або меню ще не прочитано. Виклич read_menus і візьми номери звідти.'
+
+local function new_id()
+  return tostring(java.import(ROOT .. 'screenreader.commands.CommandMenus'):newId())
+end
+
+local function describe_node(world, node)
+  if node.items then
+    return world.hide and 'підменю, назву ' .. HIDDEN or 'підменю «' .. node.name .. '»'
+  end
+  return describe_command(world, node.command)
+end
+
+local function describe_nodes(world, nodes)
+  local lines = {}
+  for i, node in ipairs(nodes) do
+    lines[i] = describe_node(world, node)
+  end
+  return lines
+end
+
+-- Меню SandFly, власні меню й усі їхні підменю: { list, nodes, custom, text }.
+--   list — меню { title, place, holder, is_sandfly }, пункти лежать у holder.items;
+--   nodes — пункти всіх меню за номерами: команди { command } і підменю { id, name, items };
+--   custom — власні меню так, як їх записано; text — опис для ШІ.
+local function read_menus(world)
+  local breathe = make_breather()
+  local function convert(nodes)
+    local items = {}
+    for i = 0, integer(nodes:size()) - 1 do
+      breathe()
+      local node = nodes:get(i)
+      -- Значення має лише команда. У підменю його немає.
+      local is_command, command = pcall(function() return node:getValue() end)
+      items[i + 1] = is_command and { command = tostring(command) }
+        or { id = tostring(node:getId()), name = tostring(node:getName()), items = convert(node:getChildren()) }
+    end
+    return items
+  end
+
+  local top = java.import(ROOT .. 'screenreader.commands.CommandMenus')
+    :items(world.sandfly.service, preferences(world.sandfly), 'sandfly')
+  local list = { { title = 'Меню SandFly', holder = { items = convert(top) }, is_sandfly = true } }
+  local nodes, lines, custom = {}, {}, read_list(world, 'pref_custom_menus')
+  if not world.hide then
+    for _, menu in ipairs(custom) do
+      list[#list + 1] = { title = 'Меню', place = ' «' .. menu.name .. '»', holder = menu }
+    end
+  end
+  -- Підменю дописуємо в кінець того самого списку, тому черга дійде й до них.
+  for i = 1, math.huge do
+    local menu = list[i]
+    if not menu then
+      break
+    end
+    lines[#lines + 1] = 'Меню ' .. i .. ': ' .. menu.title .. (world.hide and '' or menu.place or '')
+    for _, node in ipairs(menu.holder.items) do
+      breathe()
+      nodes[#nodes + 1] = node
+      local text
+      if node.items then
+        list[#list + 1] = { title = 'Підменю', place = ' «' .. node.name .. '»', holder = node, is_sandfly = menu.is_sandfly }
+        text = describe_node(world, node) .. '. Його пункти: меню ' .. #list
+      else
+        text = describe_command(world, node.command)
+        if not world.hide or world.own:contains(node.command) then
+          text = text .. ' = ' .. node.command
+        end
+      end
+      lines[#lines + 1] = #nodes .. ' ' .. text
+    end
+  end
+  return { list = list, nodes = nodes, custom = custom, text = table.concat(lines, '\n') }
+end
+
+-- Новий вміст меню зі слів ШІ: номерів пунктів, проміжків «1-12» і внутрішніх імен команд.
+local function parse_nodes(plan, words)
+  local menus, result, seen = plan.menus, {}, {}
+  local function add(node)
+    if seen[node.command or node] then
+      fail(describe_node(plan.world, node) .. ': названо двічі.')
+    end
+    seen[node.command or node] = true
+    result[#result + 1] = node
+  end
+  for _, word in ipairs(words) do
+    local text = trim(tostring(word))
+    local first, last = text:match('^(%d+)%-(%d+)$')
+    first = math.tointeger(tonumber(first or text:match('^%d+$')))
+    if not first then
+      add({ command = parse_command(plan.after, text) })
+    elseif menus.text ~= plan.world.menus_text then
+      fail(READ_AGAIN)
+    else
+      for number = first, math.tointeger(tonumber(last)) or first do
+        add(menus.nodes[number] or fail('пункту ' .. number .. ' у меню немає.'))
+      end
+    end
+  end
+  return result
+end
+
+-- given — { menu, name, items } від ШІ: menu — номер наявного меню, name — назва нового.
+local function plan_menu(plan, given)
+  local world, after = plan.world, plan.after
+  if type(given.items) ~= 'table' then
+    fail('потрібен увесь вміст меню в items.')
+  end
+  plan.menus = plan.menus or read_menus(world)
+  local menus, menu, old = plan.menus, nil, nil
+  local nodes = parse_nodes(plan, given.items)
+  if given.menu then
+    menu = menus.text == world.menus_text and menus.list[math.tointeger(tonumber(given.menu))] or fail(READ_AGAIN)
+    if equal(nodes, menu.holder.items) then
+      return
+    end
+    old = describe_nodes(plan.before, menu.holder.items)
+  else
+    local name = trim(tostring(given.name or ''))
+    if name == '' then
+      fail('для нового меню потрібна назва в name, а для наявного — номер у menu.')
+    end
+    for _, own in ipairs(menus.custom) do
+      if simplify(own.name) == simplify(name) then
+        fail('меню «' .. name .. '» уже є.')
+      end
+    end
+    menu = { title = 'Меню', place = ' «' .. name .. '»', holder = { id = new_id(), name = name } }
+    menus.list[#menus.list + 1] = menu
+    menus.custom[#menus.custom + 1] = menu.holder
+    after.titles['MENU:' .. menu.holder.id] = name
+  end
+  menu.holder.items = nodes
+  menu.key = full_key(world, menu.is_sandfly and 'pref_sandfly_menu_tree' or 'pref_custom_menus')
+  add_change(plan, { title = menu.title, place = menu.place, old = old, new = describe_nodes(after, nodes), key = menu.key })
+  if not given.menu then
+    -- Щоб наступні зміни могли назвати це меню.
+    put(plan, menu.key, json.encode(menus.custom))
+  end
+end
+
+-- Коли всі меню вже змінено: перевіряє, що кожне підменю стоїть рівно в одному місці, і додає меню
+-- до плану.
+local function finish_menus(plan)
+  local world, menus = plan.world, plan.menus
+  local places, commands = { [menus.list[1].holder] = true }, {}
+  local function walk(nodes, found)
+    for _, node in ipairs(nodes) do
+      if node.command then
+        found[node.command] = true
+      elseif places[node] then
+        fail(describe_node(world, node) .. ' стоїть у двох місцях.')
+      else
+        places[node] = true
+        walk(node.items, found)
+      end
+    end
+  end
+  walk(menus.list[1].holder.items, commands)
+  for _, menu in ipairs(menus.custom) do
+    places[menu] = true
+    walk(menu.items, {})
+  end
+
+  local own_key, sandfly_key
+  for _, menu in ipairs(menus.list) do
+    if menu.key and not places[menu.holder] then
+      fail('ти міняєш підменю, якого вже немає в жодному меню.')
+    elseif menu.is_sandfly then
+      sandfly_key = sandfly_key or menu.key
+    else
+      own_key = own_key or menu.key
+    end
+  end
+  if own_key then
+    put(plan, own_key, json.encode(menus.custom))
+  end
+  if sandfly_key then
+    -- Разом із меню SandFly тримає перелік відомих їй пунктів і перемикач кожного.
+    local seen = {}
+    for i, row in ipairs(menu_rows(world)) do
+      seen[i] = row.command
+      if row.key then
+        put(plan, full_key(world, row.key), commands[row.command] == true)
+      end
+    end
+    put(plan, sandfly_key, json.encode({ seen = seen, items = menus.list[1].holder.items }))
+  end
+end
+
+-- Опис формату макросів, який SandFly має саме для ШІ.
+local function macro_format(world)
+  local file = world.sandfly.service:getAssets():open('item-files.md')
+  local text = tostring(java.new(java.import('java.util.Scanner'), file, 'UTF-8'):useDelimiter('\\A'):next())
+  local first = text:find('\n## Macros', 1, true)
+  if not first then
+    error('В описі формату SandFly немає розділу про макроси', 0)
+  end
+  local last = text:find('\n## ', first + 1, true)
+  return trim(text:sub(first, last))
+end
+
+-- Макрос так, як його зрозуміла SandFly: таблиця й об'єкт Java.
+local function understood(macro)
+  local macros = java.import(ROOT .. 'screenreader.macros.Macros').INSTANCE
+  local parsed = macros:macroFromJson(json.encode({ macro }))
+  if parsed == nil then
+    fail('SandFly не змогла його прочитати.')
+  end
+  return json.decode(tostring(macros:macroToJson(parsed)))[1], parsed
+end
+
+-- Перше поле, якого в kept немає, хоча в given воно є. Чого SandFly не розуміє, те вона мовчки відкидає.
+local function lost_field(given, kept, name)
+  for key, value in pairs(given) do
+    local path = (name and name .. '.' or '') .. key
+    local is_empty = value == false or value == '' or value == 0 or type(value) == 'table' and next(value) == nil
+    if kept[key] == nil and not is_empty then
+      return path
+    elseif type(value) == 'table' and type(kept[key]) == 'table' then
+      local lost = lost_field(value, kept[key], path)
+      if lost then
+        return lost
+      end
+    end
+  end
+end
+
+local AUDIO = { any = 'будь-який звуковий пристрій', bluetooth = 'пристрій Bluetooth', wired = 'дротовий пристрій' }
+
+local function describe_macro(world, macro)
+  local service, macros = world.sandfly.service, java.import(ROOT .. 'screenreader.macros.Macros')
+  local kept, parsed = understood(macro)
+  local lines = {}
+  local function audio(devices)
+    return AUDIO[devices.kind] or '«' .. tostring(devices.name) .. '»'
+  end
+  local function condition(value)
+    return tostring(macros:describe(service, value))
+  end
+  if kept.app then
+    lines[#lines + 1] = 'Працює лише в додатку ' .. tostring(macros:appName(service, kept.app)) .. '.'
+  end
+  if kept.condition then
+    lines[#lines + 1] = 'Працює лише за умови: ' .. condition(parsed:getCondition()) .. '.'
+  end
+  if kept.onConnect then
+    lines[#lines + 1] = 'Запускається сам, коли під\'єднується ' .. audio(kept.onConnect) .. '.'
+  end
+  if kept.onDisconnect then
+    lines[#lines + 1] = 'Запускається сам, коли від\'єднується ' .. audio(kept.onDisconnect) .. '.'
+  end
+  if kept.actions then
+    lines[#lines + 1] = 'Є в меню «Дії»'
+      .. (kept.actionsCondition and ' за умови: ' .. condition(parsed:getActionsCondition()) or '') .. '.'
+  end
+  if kept.folder then
+    lines[#lines + 1] = 'Лежить у папці «' .. kept.folder .. '».'
+  end
+  local steps = parsed:getSteps()
+  for i, step in ipairs(kept.steps) do
+    -- Назви макросу чи меню, яких ще не записано, SandFly не знає, а world знає.
+    lines[#lines + 1] = i .. '. ' .. (step.type == 'command' and describe_command(world, step.command)
+      or tostring(macros:describe(service, steps:get(i - 1))))
+  end
+  return lines
+end
+
+-- macro — макрос від ШІ у форматі SandFly.
+local function plan_macro(plan, macro)
+  local world, after, key = plan.world, plan.after, full_key(plan.world, 'pref_macros')
+  macro.name = trim(tostring(macro.name or ''))
+  if macro.name == '' or type(macro.steps) ~= 'table' or #macro.steps == 0 then
+    fail('потрібні назва в name і кроки в steps.')
+  end
+  local list, old = read_list(after, 'pref_macros'), nil
+  local place = #list + 1
+  for i, saved in ipairs(list) do
+    if simplify(saved.name) == simplify(macro.name) then
+      if old or not equal(saved, world.macros_read and world.macros_read[saved.id]) then
+        fail('макрос із такою назвою вже є. ' .. (world.hide and 'Дай іншу назву.'
+          or 'Щоб замінити його, спершу прочитай його через read_macros, інакше дай іншу назву.'))
+      end
+      place, old = i, saved
+    end
+  end
+
+  macro.id = old and old.id or new_id()
+  for _, step in ipairs(macro.steps) do
+    if step.type == 'command' then
+      step.command = parse_command(after, tostring(step.command))
+    elseif step.type == 'open_app' then
+      step.app = parse_command(after, 'OPEN_APP:' .. tostring(step.app):gsub('^OPEN_APP:', ''))
+    end
+  end
+  local kept, parsed = understood(macro)
+  for i, step in ipairs(macro.steps) do
+    if not kept.steps[i] or kept.steps[i].type ~= step.type then
+      fail('SandFly не прийняла кроку ' .. i .. ' або одного з кроків перед ним: не знає такого type, або бракує обов\'язкового поля.')
+    end
+  end
+  local lost = lost_field(macro, kept)
+  if lost then
+    fail('SandFly не прийняла поля ' .. lost .. '.')
+  end
+  local problem = java.import(ROOT .. 'screenreader.macros.Macros'):analyze(parsed:getSteps()):getProblem()
+  if problem ~= nil then
+    fail('крок ' .. integer(problem:getIndex()) + 1 .. ': '
+      .. tostring(world.sandfly.service:getString(integer(problem:getMessage()))) .. '.')
+  end
+
+  if old then
+    kept.shortcut = old.shortcut
+    kept.folder = kept.folder or kept.app == old.app and old.folder or nil
+  end
+  list[place] = kept
+  add_change(plan, {
+    title = 'Макрос',
+    place = ' «' .. kept.name .. '»',
+    old = old and describe_macro(plan.before, old) or nil,
+    new = describe_macro(after, kept),
+    key = key,
+    steps = true,
+  })
+  put(plan, key, json.encode(list))
+  after.titles['MACRO:' .. kept.id] = kept.name
+end
+
+---------------------------------------------------------------------------------------------------
+-- Згода, запис і скасування
+
+local HISTORY = 'history'
+
+local asking -- вікно, яке зараз питає згоди
+local opened -- вікно з питанням, відкрите останнім
+local notes = {} -- що сказати ШІ разом із наступним питанням
+
+-- Показує, що буде зроблено, і чекає. Повертає true, лише якщо натиснуто кнопку згоди.
+local function confirm(title, lines, yes, no)
+  if asking then
+    fail('Спершу дайте відповідь у вікні, яке вже відкрито.')
+  end
+  local items, agreed = {}, false
+  for i = 1, math.min(#lines, MAX_REQUEST_LINES) do
+    -- Що не вміщується окремими рядками, стоїть разом в останньому.
+    local text = i < MAX_REQUEST_LINES and lines[i] or table.concat(lines, '\n', i)
+    items[i] = { type = 'label', id = 'line' .. i, label = text }
+  end
+  items[#items + 1] = { type = 'button', label = yes, close = true, onClick = function() agreed = true end }
+  items[#items + 1] = { type = 'button', label = no, close = true }
+  local ok, err = pcall(function()
+    asking = sf.ui.window({ title = title, items = items })
+    -- SandFly сама ставить тут фокус, але це можна вимкнути.
+    sf.sleep(1000)
+    if not asking.closed then
+      asking:focus('line1')
+    end
+    asking:wait()
+  end)
+  asking = nil
+  if not ok then
+    fail(explain(err))
+  end
+  return agreed
+end
+
+-- Рядки запиту про одну зміну. back — її скасовують, later — після неї там змінили щось іще.
+local function change_lines(change, back, later)
+  local old, new = change.old, change.new
+  if back then
+    old, new = new, old
+  end
+  local title = change.title .. (change.place or '')
+  local warning = later and ' Відтоді тут змінили щось іще, і це теж зникне.' or ''
+  if type(new) == 'string' then
+    local now = later and '' or (back and 'зараз' or 'було') .. ' «' .. old .. '», '
+    return { title .. ': ' .. now .. 'стане «' .. new .. '».' .. warning
+      .. (change.note and not back and ' ' .. change.note or '') }
+  end
+  if not new then
+    return { title .. ': видалити.' .. warning }
+  end
+
+  -- Меню або макрос: old і new — їхні пункти або кроки словами.
+  local lines = {}
+  if change.steps then
+    lines[1] = title .. ': ' .. (not old and 'створити.' or back and 'повернути попередній.' or 'замінити той, що є.')
+      .. warning .. ' Кроки:'
+  elseif not old then
+    lines[1] = title .. ': створити.' .. warning .. ' Пункти:'
+  else
+    lines[1] = title .. ': змінити.' .. warning
+    for _, difference in ipairs({ { 'Додати: ', new, old }, { 'Прибрати: ', old, new } }) do
+      local rest = {}
+      for _, text in ipairs(difference[3]) do
+        rest[text] = (rest[text] or 0) + 1
+      end
+      local found = {}
+      for _, text in ipairs(difference[2]) do
+        if (rest[text] or 0) > 0 then
+          rest[text] = rest[text] - 1
+        else
+          found[#found + 1] = text
+        end
+      end
+      if #found > 0 then
+        lines[#lines + 1] = difference[1] .. table.concat(found, '; ') .. '.'
+      end
+    end
+    lines[#lines + 1] = 'Новий порядок:'
+  end
+  append(lines, new)
+  return lines
+end
+
+local function read_history()
+  local history = sf.storage.get(HISTORY)
+  return type(history) == 'table' and history or {}
+end
+
+-- Коли сховище скрипту повне, забуває найдавніші зміни. Повертає false, якщо не вмістилася й остання.
+local function save_history(history)
+  while #history > MAX_HISTORY do
+    table.remove(history, 1)
+  end
+  while true do
+    local ok, err = pcall(sf.storage.set, HISTORY, history)
+    if ok then
+      return true
+    elseif #history <= 1 then
+      sf.log.error('Не вдалося запам\'ятати зміну: ' .. tostring(err))
+      return false
+    end
+    table.remove(history, 1)
+  end
+end
+
+local function show_undo_button()
+  if opened and not opened.closed then
+    local visible = #read_history() > 0
+    opened:set('undo', { visible = visible })
+    if not visible then
+      -- Фокус був на кнопці, а вона зникла.
+      opened:focus('question')
+    end
+  end
+end
+
+-- Записує поле field кожного запису: old або new. Повертає { [key] = true } для тих, які не змінилися.
+local function write_records(sandfly, records, field)
+  local values = java.new(java.import('java.util.HashMap'))
+  local keys, wrong = {}, {}
+  for i, record in ipairs(records) do
+    values:put(record.key, to_java(record[field]))
+    keys[i] = record.key
+  end
+  sf.log.info('Записую: ' .. table.concat(keys, ', '))
+  sandfly.backup:writeProfileValues(sandfly.service, values)
+  for _, record in ipairs(records) do
+    wrong[record.key] = not equal(read_record(sandfly, record.key), record[field]) or nil
+  end
+  if next(wrong) then
+    sf.log.error('SandFly не записала змін')
+  end
+  return wrong
+end
+
+-- Робить те, на що дано згоду. Спершу запам'ятовує старі значення: без них скасувати не вийде.
+-- Повертає зміни, яких SandFly не зробила.
+local function apply(sandfly, plan)
+  for _, record in ipairs(plan.records) do
+    if not equal(read_record(sandfly, record.key), record.old) then
+      fail('Нічого не змінено: доки людина відповідала, у SandFly щось змінилося. Прочитай значення знову.')
+    end
+  end
+  local history = read_history()
+  local entry = { changes = plan.changes, records = plan.records }
+  history[#history + 1] = entry
+  if not save_history(history) then
+    fail('Нічого не змінено: не вдалося запам\'ятати старих значень, щоб потім їх повернути.')
+  end
+
+  local wrong = write_records(sandfly, plan.records, 'new')
+  local done, failed = {}, {}
+  for _, change in ipairs(plan.changes) do
+    local list = wrong[change.key] and failed or done
+    list[#list + 1] = change
+  end
+  if #failed > 0 then
+    -- Скасовувати треба лише те, що зроблено.
+    entry.changes = done
+    if #done == 0 then
+      table.remove(history)
+    end
+    save_history(history)
+  end
+  return failed
+end
+
+local function undo()
+  local history = read_history()
+  local entry = history[#history]
+  if not entry then
+    sf.speak('Скасовувати нічого', { interrupt = true })
+    return
+  end
+  local sandfly = open_sandfly()
+  local touched, lines = {}, {}
+  for _, record in ipairs(entry.records) do
+    touched[record.key] = not equal(read_record(sandfly, record.key), record.new)
+  end
+  for _, change in ipairs(entry.changes) do
+    append(lines, change_lines(change, true, touched[change.key]))
+  end
+  if not confirm('Скасувати останню зміну?', lines, 'Скасувати зміну', 'Лишити як є') then
+    return
+  end
+
+  if next(write_records(sandfly, entry.records, 'old')) then
+    fail('Повернути старі значення не вдалося. Подробиці в журналі скрипту.')
+  end
+  table.remove(history)
+  save_history(history)
+  notes[#notes + 1] = 'Людина скасувала останню зміну, яку ти зробив. Нинішні значення прочитай знову.'
+  show_undo_button()
+  sf.speak('Скасовано', { interrupt = true })
+end
+
+---------------------------------------------------------------------------------------------------
+-- Що ШІ може зробити через скрипт
+
+-- %s — NO_CHANGES або WITH_CHANGES.
 local INSTRUCTIONS = [[
 Ти помічник із налаштувань SandFly, програми зчитування з екрана для Android. Твої відповіді слухає незряча людина: їх читає вголос SandFly.
 
@@ -901,9 +1898,8 @@ local INSTRUCTIONS = [[
 - Спирайся лише на перелік і на те, що показали read_settings і find_commands. SandFly відрізняється від TalkBack та інших програм, тому не переноси сюди знань про них. Якщо чогось немає, прямо скажи, що не знаєш.
 - Останній екран переліку, «Гучність телефону», — це гучність і режим звуку самого телефону, а не налаштування SandFly. Його теж показує read_settings.
 - «Типово» біля значення означає, що діє те, що встановила сама SandFly. «Так записано в SandFly» означає внутрішній запис, наприклад назву синтезатора com.google.android.tts. Якщо точно знаєш, що це, скажи звичайними словами, інакше наведи запис як є.
-- Комбінацій клавіш, власних меню, макросів, словників, жестів для окремих додатків та елементів, а також екранів, вмісту яких немає в переліку, ти не бачиш. Коли питають про них, скажи про це й назви екран, де їх шукати, якщо він є в переліку.
 - Коли read_settings каже, що значення не видно або його не вдалося прочитати, так і скажи й назви екран, де його подивитися. Не кажи, що людина чогось не міняла, якщо цього не сказав read_settings.
-- Змінювати налаштування ти не можеш. Якщо просять щось змінити, поясни, як зробити це самому: які екрани відкрити по черзі й що там вибрати.
+%s
 - Слово «приховано» означає, що людина не дозволила надсилати свої тексти. Не проси їх назвати. Якщо без них відповісти не можна, скажи, що для цього треба вимкнути «Не надсилати мої тексти» в налаштуваннях скрипту.
 
 Як відповідати
@@ -912,10 +1908,24 @@ local INSTRUCTIONS = [[
 - Звичайним текстом, без розмітки: без зірочок, решіток, таблиць, емодзі.
 - Перелік пиши так, щоб кожен пункт був в окремому рядку.
 - Назви екранів, налаштувань, жестів і команд бери точно з переліку, у лапках «». Шлях пиши через кому: «Жести», «Жести одним пальцем».
-- Не згадуй номерів, назв read_settings і find_commands та внутрішніх імен.]]
+- Не згадуй номерів, назв своїх дій на зразок read_settings та внутрішніх імен.]]
+
+local NO_CHANGES = [[
+- Комбінацій клавіш, власних меню, макросів, словників, жестів для окремих додатків та елементів, а також екранів, вмісту яких немає в переліку, ти не бачиш. Коли питають про них, скажи про це й назви екран, де їх шукати, якщо він є в переліку.
+- Змінювати налаштування ти зараз не можеш. Якщо просять щось змінити, поясни, як зробити це самому: які екрани відкрити по черзі й що там вибрати. Додай, що ти зробиш це сам, якщо ввімкнути «Дозволити зміни» в налаштуваннях скрипту.]]
+
+local WITH_CHANGES = [[
+- Комбінацій клавіш, словників, жестів для окремих додатків та елементів, а також екранів, вмісту яких немає в переліку, ти не бачиш і не міняєш. Коли питають про них, скажи про це й назви екран, де їх шукати, якщо він є в переліку.
+- Меню SandFly і власні меню показує read_menus, макроси і їхній формат — read_macros.
+- Коли людина просить щось змінити, зроби це через change. Без прохання нічого не міняй, лише порадь.
+- Перед зміною прочитай, що є зараз. Назви варіантів бери з read_settings, внутрішні імена команд — із find_commands або read_menus.
+- Усе, що стосується одного прохання, передай одним викликом change. Самої згоди не питай: скрипт сам покаже людині всі зміни, спитає її і скаже тобі, що вийшло. Якщо людина відмовилася, не повторюй, а спитай, що зробити інакше.
+- Після зміни коротко скажи, що тепер інакше. Якщо скрипт чогось не міняє, назви причину й поясни, як зробити це самому.
+- Про новий макрос скажи, що його треба запустити й перевірити: чи знаходить він потрібні кнопки, видно лише тоді. Якщо людина не сказала, звідки його запускати, запропонуй жест або меню.
+- Видаляти й перейменовувати меню та макроси ти не вмієш. Поясни, що це роблять на екранах SandFly.]]
 
 -- schema — готовий JSON: порядок полів у ньому не змінюється, тому ШІ бере повторну частину
--- запиту зі свого кешу, і вона коштує менше.
+-- запиту зі свого кешу, і вона коштує менше. changes — лише коли зміни дозволено.
 local TOOLS = {
   {
     name = 'read_settings',
@@ -927,7 +1937,35 @@ local TOOLS = {
     description = 'Шукає команди SandFly за словами з їхніх назв і показує, на які жести й клавіші гучності призначено кожну. Викликай, коли питають, яким жестом щось зробити або чи вміє SandFly якусь дію. Якщо нічого не знайшлося, спробуй інші слова: у відповіді будуть назви категорій, і категорію можна запитати цілком.',
     schema = '{"type":"object","properties":{"query":{"type":"string","description":"Слова з назви команди тією мовою, якою написано перелік, або точна назва категорії"}},"required":["query"]}',
   },
+  {
+    name = 'read_menus',
+    changes = true,
+    description = 'Показує, що є в меню SandFly, у власних меню людини та їхніх підменю, з номерами меню й пунктів. Викликай перед тим, як міняти меню.',
+    schema = '{"type":"object","properties":{}}',
+  },
+  {
+    name = 'read_macros',
+    changes = true,
+    description = 'Без names показує назви макросів людини й опис формату, яким пишуть макроси. З names показує ці макроси повністю. Викликай перед тим, як створити або змінити макрос.',
+    schema = '{"type":"object","properties":{"names":{"type":"array","items":{"type":"string"},"description":"Назви макросів, які треба показати повністю"}}}',
+  },
+  {
+    name = 'change',
+    changes = true,
+    description = 'Змінює налаштування, жести, меню й макроси SandFly. Скрипт показує людині всі зміни й сам питає згоди. Спершу робить макроси, потім меню, потім settings, тому меню й жест можуть називати щойно створений макрос. Команду всюди називай внутрішнім ім\'ям, наприклад «READ_FROM_TOP». Макрос — «MACRO:назва», власне меню — «MENU:назва», додаток — «OPEN_APP:пакет», нічого не робити — «UNASSIGNED».',
+    schema = '{"type":"object","properties":{"settings":{"type":"array","description":"Пункти з переліку, які треба змінити","items":{"type":"object","properties":{"number":{"type":"integer","description":"Номер пункту"},"value":{"type":"string","description":"Нове значення. Перемикач: «увімкнено» або «вимкнено». Список: назва варіанта. Список, де вибирають кілька: усі потрібні назви через крапку з комою. Повзунок: відсотки, наприклад «80». Час: «22:30». Пункт, який показано як «вибрано» чи «не вибрано»: «вибрано». Жест або клавіша гучності: команда. Повернути типове, крім жестів: «типово»"}},"required":["number","value"]}},"menus":{"type":"array","description":"Меню, які треба створити або змінити. Меню, на яке посилається інше, пиши раніше за нього","items":{"type":"object","properties":{"menu":{"type":"integer","description":"Номер наявного меню з read_menus"},"name":{"type":"string","description":"Назва нового меню, якщо menu не вказано"},"items":{"type":"array","items":{"type":"string"},"description":"Увесь новий вміст по порядку: номери пунктів із read_menus, проміжки на зразок «1-12» і команди. Чого тут немає, те з меню зникне"}},"required":["items"]}},"macros":{"type":"string","description":"JSON: список макросів у форматі з read_macros, без id. Макрос із назвою, яка вже є, замінить наявний, але спершу його треба прочитати. Макрос, який запускає інший, пиши після нього"}}}',
+  },
 }
+
+local function allowed_tools(changes)
+  local list = {}
+  for _, tool in ipairs(TOOLS) do
+    if changes or not tool.changes then
+      list[#list + 1] = tool
+    end
+  end
+  return list
+end
 
 local function describe_screens(screens)
   local lines = {}
@@ -1066,7 +2104,7 @@ function HANDLERS.find_commands(world, input)
   for i = 1, math.min(#found, MAX_COMMANDS) do
     local command = found[i].command
     local places = world.assigned[command.id]
-    lines[i] = command.title .. ' (' .. command.category .. '): '
+    lines[i] = command.title .. (world.changes and ' = ' .. command.id or '') .. ' (' .. command.category .. '): '
       .. (places and table.concat(places, '; ') or 'ні жесту, ні клавіші гучності немає') .. '.'
   end
   if #found > MAX_COMMANDS then
@@ -1078,15 +2116,135 @@ function HANDLERS.find_commands(world, input)
   return table.concat(lines, '\n')
 end
 
+function HANDLERS.read_menus(world)
+  world.menus_text = read_menus(world).text
+  return world.menus_text .. (world.hide and '\nВласних меню людини тут не видно, і змінити їх не можна.' or '')
+end
+
+function HANDLERS.read_macros(world, input)
+  local list = world.hide and {} or read_list(world, 'pref_macros')
+  local lines = {}
+  if type(input.names) == 'table' and #input.names > 0 then
+    world.macros_read = world.macros_read or {}
+    for _, name in ipairs(input.names) do
+      local before = #lines
+      for _, macro in ipairs(list) do
+        if simplify(macro.name) == simplify(tostring(name)) then
+          world.macros_read[macro.id] = macro
+          -- id і shortcut скрипт поверне на місце сам.
+          local shown = {}
+          for key, value in pairs(macro) do
+            shown[key] = key ~= 'id' and key ~= 'shortcut' and value or nil
+          end
+          lines[#lines + 1] = json.encode(shown)
+        end
+      end
+      if #lines == before then
+        lines[#lines + 1] = 'Макросу «' .. tostring(name) .. '» не видно.'
+      end
+    end
+    return table.concat(lines, '\n')
+  end
+  for i, macro in ipairs(list) do
+    lines[i] = macro.name
+  end
+  return (world.hide and 'Наявних макросів людини не видно, і змінити їх не можна.'
+    or 'Макроси: ' .. (#lines > 0 and table.concat(lines, '; ') or 'немає жодного') .. '.')
+    .. '\n\n' .. macro_format(world)
+end
+
+-- Список, який передав ШІ. Макроси він передає текстом JSON.
+local function given_list(input, name)
+  local list = input[name]
+  if type(list) == 'string' then
+    local ok, decoded = pcall(json.decode, list)
+    list = ok and decoded
+  elseif list == nil then
+    list = {}
+  end
+  local is_list = type(list) == 'table' and (#list > 0 or next(list) == nil)
+  for _, item in ipairs(is_list and list or {}) do
+    is_list = is_list and type(item) == 'table'
+  end
+  return is_list and list or fail('Нічого не змінено: ' .. name .. ' має бути списком об\'єктів.')
+end
+
+function HANDLERS.change(world, input)
+  local macros, menus, settings = given_list(input, 'macros'), given_list(input, 'menus'), given_list(input, 'settings')
+  if #macros + #menus + #settings == 0 then
+    fail('Нічого не змінено: передай, що змінити, у settings, menus або macros.')
+  end
+  refresh(world)
+  local plan, breathe = new_plan(world), make_breather()
+  for i, macro in ipairs(macros) do
+    breathe()
+    attempt(plan, 'Макрос ' .. i, plan_macro, macro)
+  end
+  for i, menu in ipairs(menus) do
+    breathe()
+    attempt(plan, 'Меню ' .. i .. ' із menus', plan_menu, menu)
+  end
+  if plan.menus and #plan.problems == 0 then
+    attempt(plan, 'menus', finish_menus)
+  end
+  for _, setting in ipairs(settings) do
+    breathe()
+    local item = world.items[math.tointeger(tonumber(setting.number))]
+    if item then
+      attempt(plan, 'Пункт ' .. item.id .. ', ' .. item.title, plan_item, item, trim(tostring(setting.value)))
+    else
+      plan.problems[#plan.problems + 1] = 'Пункту ' .. tostring(setting.number) .. ' у переліку немає.'
+    end
+  end
+  if #plan.problems > 0 then
+    fail('Нічого не змінено. Виправ і передай усе ще раз:\n' .. table.concat(plan.problems, '\n'))
+  end
+  check_navigation(plan)
+  if #plan.changes == 0 then
+    return 'Нічого не змінено: усе вже саме так.'
+  end
+
+  local lines = {}
+  for _, change in ipairs(plan.changes) do
+    append(lines, change_lines(change))
+  end
+  if #table.concat(lines, '\n') > MAX_REQUEST then
+    fail('Нічого не змінено: змін забагато для одного запиту, людина не побачила б їх усіх. Передай їх частинами.')
+  end
+  if not world.confirm('Зробити ці зміни?', lines, 'Змінити', 'Не змінювати') then
+    return 'Людина не погодилася. Нічого не змінено.'
+  end
+  local failed = apply(world.sandfly, plan)
+  world.changed = world.changed or #failed < #plan.changes
+  -- Зміну вже зроблено, тому помилка тут не має виглядати як невдала зміна.
+  local ok, err = pcall(refresh, world)
+  if not ok then
+    sf.log.error('Не вдалося прочитати налаштування після зміни: ' .. tostring(err))
+  end
+  show_undo_button()
+  if #failed == 0 then
+    sf.speak('Змінено')
+    return 'Людина погодилася, усе змінено.'
+  end
+  sf.speak('Не все вдалося змінити')
+  local titles = {}
+  for i, change in ipairs(failed) do
+    titles[i] = change.title .. (world.hide and '' or change.place or '')
+  end
+  return 'Людина погодилася, але SandFly не змінила цього: ' .. table.concat(titles, '; ') .. '.'
+    .. (#failed < #plan.changes and ' Решту змінено.' or '')
+end
+
 -- Виконує прохання ШІ. Помилку повертає йому словами, щоб він міг виправитися.
 local function run_calls(world, calls)
   local results = {}
   for i, call in ipairs(calls) do
     local result = { id = call.id, name = call.name }
-    local handler = HANDLERS[call.name]
     local ok, answer = false, { user = 'Такої дії немає.' }
-    if handler then
-      ok, answer = pcall(handler, world, type(call.input) == 'table' and call.input or {})
+    for _, tool in ipairs(allowed_tools(world.changes)) do
+      if tool.name == call.name then
+        ok, answer = pcall(HANDLERS[tool.name], world, type(call.input) == 'table' and call.input or {})
+      end
     end
     if ok then
       result.text = table.concat({ answer, table.unpack(world.troubles) }, '\n')
@@ -1096,7 +2254,7 @@ local function run_calls(world, calls)
         result.text = answer.user
       else
         sf.log.error(tostring(call.name) .. ': ' .. tostring(answer))
-        result.text = 'Не вдалося прочитати дані SandFly.'
+        result.text = 'Не вийшло: у скрипті або в SandFly сталася помилка.'
       end
     end
     sf.log.info(tostring(call.name) .. ': ' .. #result.text .. ' байтів у відповідь')
@@ -1200,9 +2358,9 @@ local MODELS = {
 }
 
 -- Опис дій для ШІ. Служби різняться назвою поля зі схемою.
-local function tools_json(schema_field, extra)
+local function tools_json(chat, schema_field, extra)
   local list = {}
-  for i, tool in ipairs(TOOLS) do
+  for i, tool in ipairs(allowed_tools(chat.changes)) do
     list[i] = '{' .. (extra or '') .. '"name":' .. json.encode(tool.name)
       .. ',"description":' .. json.encode(tool.description)
       .. ',"' .. schema_field .. '":' .. tool.schema .. '}'
@@ -1233,7 +2391,7 @@ SERVICES.claude = {
       '"output_config":{"effort":"' .. EFFORT .. '"}',
       -- Кеш: перелік налаштувань і попередня розмова в наступних запитах коштують значно менше.
       '"cache_control":{"type":"ephemeral"}',
-      '"tools":' .. tools_json('input_schema'),
+      '"tools":' .. tools_json(chat, 'input_schema'),
       '"system":[{"type":"text","text":' .. json.encode(chat.system) .. ',"cache_control":{"type":"ephemeral"}}]',
       '"messages":[' .. table.concat(chat.history, ',') .. ']',
     }
@@ -1304,7 +2462,7 @@ SERVICES.gemini = {
       -- Не зберігати розмову на серверах Google.
       '"store":false',
       '"system_instruction":' .. json.encode(chat.system),
-      '"tools":' .. tools_json('parameters', '"type":"function",'),
+      '"tools":' .. tools_json(chat, 'parameters', '"type":"function",'),
       '"generation_config":{"thinking_level":"' .. EFFORT .. '","max_output_tokens":' .. MAX_TOKENS .. '}',
       '"input":[' .. table.concat(chat.history, ',') .. ']',
     }, ',') .. '}'
@@ -1558,16 +2716,21 @@ local function copy(text)
   sf.speak(ok and 'Скопійовано' or explain(err), { interrupt = true })
 end
 
-local opened -- вікно, відкрите останнім
+local function run_undo()
+  local ok, err = pcall(undo)
+  if not ok then
+    sf.speak(explain(err), { interrupt = true })
+  end
+end
 
 local function open_window(service, key, model)
   local form
   local title = MODELS[model] or model
-  local hide = sf.settings.get('hideTexts') ~= false
+  local hide, changes = sf.settings.get('hideTexts') ~= false, sf.settings.get('allowChanges') == true
   local world, chat
   local turn = 0 -- номер питання: за ним видно, що відповідь уже не потрібна
   local busy = false
-  local timer
+  local timer, deadline
   local shown = {}
 
   local function stop_timer()
@@ -1584,6 +2747,7 @@ local function open_window(service, key, model)
     local label = waiting and 'Чекаю на відповідь від ' .. service.name .. ' ' .. title or 'Запитати'
     form:set('question', { enabled = not waiting })
     form:set('ask', { enabled = not waiting, label = label })
+    form:set('undo', { enabled = not waiting })
   end
 
   -- Показує відповідь або причину невдачі, ставить туди фокус і знову дає запитати.
@@ -1635,12 +2799,19 @@ local function open_window(service, key, model)
   end
 
   local function show_problem(text)
+    if world and world.changed then
+      -- Невдале питання зникає з розмови, тому про зміну ШІ дізнається лише звідси.
+      text = 'Зміну зроблено, але відповіді немає. ' .. text
+      notes[#notes + 1] = 'Те, що людина просила змінити минулого разу, уже змінено, хоча твоєї відповіді вона не отримала.'
+    end
     form:set('status', { label = text, visible = true })
     return 'status'
   end
 
-  local function remind(deadline)
-    if sf.clock() > deadline then
+  local function remind()
+    if asking then
+      return -- скрипт чекає не на ШІ, а на людину
+    elseif sf.clock() > deadline then
       -- Так буває, коли SandFly зупиняє скрипт посеред роботи.
       turn = turn + 1
       chat = nil
@@ -1671,11 +2842,19 @@ local function open_window(service, key, model)
     sf.speak('Чекаю на відповідь', { interrupt = true })
     form:set('status', { visible = false })
     set_waiting(true)
-    local deadline = sf.clock() + ANSWER_WAIT_MS
-    timer = sf.setInterval(remind, REMIND_MS, deadline)
+    deadline = sf.clock() + ANSWER_WAIT_MS
+    timer = sf.setInterval(remind, REMIND_MS)
 
     local ok, err = pcall(function()
       world = world or load_world(hide)
+      world.changes, world.changed = changes, false
+      -- Поки людина думає над запитом, час на відповідь не спливає.
+      world.confirm = function(...)
+        local started = sf.clock()
+        local agreed = is_needed() and confirm(...)
+        deadline = deadline + sf.clock() - started
+        return agreed and is_needed()
+      end
       refresh(world)
       if not is_needed() then
         return
@@ -1685,11 +2864,16 @@ local function open_window(service, key, model)
         key = key,
         model = model,
         title = title,
-        system = INSTRUCTIONS .. '\n\nПерелік екранів і пунктів\n\n' .. describe_screens(world.screens),
+        changes = changes,
+        system = INSTRUCTIONS:format(changes and WITH_CHANGES or NO_CHANGES)
+          .. '\n\nПерелік екранів і пунктів\n\n' .. describe_screens(world.screens),
         history = {},
       }
-      local answer, cut = ask(chat, world, question, is_needed)
+      local told = #notes
+      local text = told > 0 and 'Від скрипту: ' .. table.concat(notes, ' ') .. '\n\nПитання: ' .. question or question
+      local answer, cut = ask(chat, world, text, is_needed)
       if answer then
+        table.move(notes, told + 1, #notes + told, 1)
         finish(show_answer, question, answer, cut)
       end
     end)
@@ -1706,11 +2890,12 @@ local function open_window(service, key, model)
       { type = 'edit', id = 'question', hint = 'Ваше питання про SandFly', onSubmit = submit },
       { type = 'button', id = 'ask', label = 'Запитати', onClick = submit },
       { type = 'label', id = 'status', label = '', visible = false },
+      { type = 'button', id = 'undo', label = 'Скасувати останню зміну', visible = #read_history() > 0, onClick = run_undo },
       { type = 'button', id = 'close', label = 'Закрити', close = true },
     },
     onClose = stop_timer,
   })
-  opened = form
+  opened, notes = form, {}
 
   -- У новому вікні SandFly сам ставить фокус, десь за пів секунди, і це буде поле. Але в його
   -- налаштуваннях це можна вимкнути. Якщо фокус уже на полі, цей виклик нічого не змінює.
@@ -1722,7 +2907,10 @@ end
 
 sf.onCommand('open', function()
   local ok, err = pcall(function()
-    if opened and not opened.closed then
+    if asking then
+      asking:focus('line1')
+      return
+    elseif opened and not opened.closed then
       opened:focus('question')
       return
     end
@@ -1739,3 +2927,5 @@ sf.onCommand('open', function()
     sf.speak(explain(err), { interrupt = true })
   end
 end)
+
+sf.onCommand('undo', run_undo)
