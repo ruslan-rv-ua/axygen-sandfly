@@ -17,7 +17,7 @@
 local manifest = {
   id = 'axygen.settings-assistant',
   name = 'Помічник налаштувань',
-  version = '2026.12.25.2',
+  version = '2026.12.25.3',
   author = 'Ruslan Iskov',
   description = 'Відповідає на питання про налаштування, жести й команди SandFly за допомогою ШІ. Якщо дозволити, змінює їх, а також меню й макроси: щоразу спершу питає згоди. Потрібні власний ключ Gemini, Claude або OpenRouter і збірка SandFly 5164 або новіша.',
   homepage = 'https://github.com/ruslan-rv-ua/axygen-sandfly/blob/main/scripts/settings-assistant.md',
@@ -124,6 +124,13 @@ local manifest = {
       summary = 'На ваше прохання помічник змінює налаштування, жести, меню й макроси. Перед кожною зміною він показує її і питає згоди.',
       default = false,
     },
+    {
+      key = 'openLastTalk',
+      type = 'switch',
+      title = 'Відкривати останню розмову',
+      summary = 'Якщо вимкнено, помічник щоразу починає нову розмову. Попередні відкриває кнопка «Розмови».',
+      default = false,
+    },
   },
   commands = {
     { id = 'open', title = 'Відкрити' },
@@ -147,10 +154,13 @@ local MAX_SETTINGS = 400 -- скільки налаштувань показув
 local MAX_DETAILED = 40 -- до скількох із них додавати пояснення й варіанти
 local MAX_COMMANDS = 80
 local MAX_TEXT = 1000
-local MAX_LINES = 38 -- у вікні SandFly разом до 50 частин
+local MAX_ITEMS = 50 -- стільки частин може мати вікно SandFly
+local OWN_ITEMS = 7 -- скільки з них у вікні помічника є завжди
+local MAX_LINES = 36 -- на скільки рядків ділити останню відповідь
 local MAX_REQUEST_LINES = 48 -- те саме у вікні, яке питає згоди
 local MAX_REQUEST = 20000 -- довшого тексту у вікні SandFly не показує до кінця
 local MAX_HISTORY = 10 -- скільки змін можна скасувати
+local MAX_TALKS = 20 -- скільки розмов зберігати
 
 ---------------------------------------------------------------------------------------------------
 -- Дрібниці
@@ -1720,6 +1730,82 @@ local function plan_macro(plan, macro)
 end
 
 ---------------------------------------------------------------------------------------------------
+-- Збережені розмови
+--
+-- Розмова — { id, time, turns }, а в turns по черзі { question, answer, cut }. Лише слова людини й
+-- відповіді ШІ: прочитаних значень немає, тому в продовженій розмові ШІ читає їх знову, а
+-- продовжити її може будь-яка служба. Найновіша розмова в списку перша.
+
+-- У назві має бути api_key: такі записи SandFly не додає у файл експорту налаштувань.
+local TALKS = 'talks_not_api_key'
+
+local MONTHS = { 'січня', 'лютого', 'березня', 'квітня', 'травня', 'червня', 'липня', 'серпня', 'вересня',
+  'жовтня', 'листопада', 'грудня' }
+
+local function new_talk()
+  return { id = os.time() .. '-' .. sf.clock(), turns = {} }
+end
+
+local function read_talks()
+  local talks = sf.storage.get(TALKS)
+  return type(talks) == 'table' and talks or {}
+end
+
+-- Чи є збережені розмови. Самих розмов не читає: коли їх багато, це довго.
+local function has_talks()
+  for _, key in ipairs(sf.storage.keys()) do
+    if key == TALKS then
+      return true
+    end
+  end
+  return false
+end
+
+-- Повертає false і причину, якщо розмови не вмістилися. Тоді лишаються ті, що були.
+local function write_talks(talks)
+  return pcall(sf.storage.set, TALKS, #talks > 0 and talks or nil)
+end
+
+local function without_talk(talks, id)
+  local rest = {}
+  for _, talk in ipairs(talks) do
+    if talk.id ~= id then
+      rest[#rest + 1] = talk
+    end
+  end
+  return rest
+end
+
+-- Ставить розмову першою. Найдавніші зникають, коли їх забагато або коли сховище скрипту повне.
+-- Повертає false, якщо не вмістилася й вона сама.
+local function save_talk(talk)
+  talk.time = os.time()
+  local talks = without_talk(read_talks(), talk.id)
+  sf.sleep(5) -- відлік двох секунд починається знову
+  table.insert(talks, 1, talk)
+  for i = #talks, MAX_TALKS + 1, -1 do
+    talks[i] = nil
+  end
+  while true do
+    local ok, err = write_talks(talks)
+    if ok then
+      return true
+    elseif #talks == 1 then
+      sf.log.error('Не вдалося зберегти розмову: ' .. tostring(err))
+      return false
+    end
+    talks[#talks] = nil
+  end
+end
+
+local function talk_title(talk)
+  local at = os.date('*t', talk.time)
+  local year = at.year ~= os.date('*t').year and ' ' .. at.year or ''
+  return string.format('%s\n%d %s%s, %d:%02d', shorten(talk.turns[1].question, 200), at.day, MONTHS[at.month], year,
+    at.hour, at.min)
+end
+
+---------------------------------------------------------------------------------------------------
 -- Згода, запис і скасування
 
 local HISTORY = 'history'
@@ -1811,7 +1897,8 @@ local function read_history()
   return type(history) == 'table' and history or {}
 end
 
--- Коли сховище скрипту повне, забуває найдавніші зміни. Повертає false, якщо не вмістилася й остання.
+-- Коли сховище скрипту повне, забуває найдавніші розмови, а коли їх немає — найдавніші зміни.
+-- Повертає false, якщо не вмістилася й остання зміна.
 local function save_history(history)
   while #history > MAX_HISTORY do
     table.remove(history, 1)
@@ -1820,11 +1907,17 @@ local function save_history(history)
     local ok, err = pcall(sf.storage.set, HISTORY, history)
     if ok then
       return true
+    end
+    local talks = read_talks()
+    if #talks > 0 then
+      talks[#talks] = nil
+      write_talks(talks)
     elseif #history <= 1 then
       sf.log.error('Не вдалося запам\'ятати зміну: ' .. tostring(err))
       return false
+    else
+      table.remove(history, 1)
     end
-    table.remove(history, 1)
   end
 end
 
@@ -2380,6 +2473,7 @@ end
 -- Щоб додати ще одну, досить описати її тут і додати її ключ та моделі в settings.
 --   headers(chat), body(chat): запит. chat.history — список готових шматків JSON.
 --   question(text), results(list): такі шматки з питання і з відповідей скрипту на прохання ШІ.
+--   answer(text): такий шматок із відповіді ШІ, взятої зі збереженої розмови.
 --   read(text, data): відповідь { item, text, calls, state }. item — шматок для chat.history.
 --     state: done — готово, calls — ШІ просить дані, cut — обірвано, refused — відмова.
 --   problem(data): помилка, яку служба надіслала замість відповіді з кодом 200. Не обов'язково.
@@ -2452,6 +2546,10 @@ SERVICES.claude = {
     return '{"role":"user","content":' .. json.encode(text) .. '}'
   end,
 
+  answer = function(text)
+    return '{"role":"assistant","content":[{"type":"text","text":' .. json.encode(text) .. '}]}'
+  end,
+
   results = function(list)
     local blocks = {}
     for i, result in ipairs(list) do
@@ -2518,6 +2616,10 @@ SERVICES.gemini = {
 
   question = function(text)
     return '{"type":"user_input","content":[{"type":"text","text":' .. json.encode(text) .. '}]}'
+  end,
+
+  answer = function(text)
+    return '{"type":"model_output","content":[{"type":"text","text":' .. json.encode(text) .. '}]}'
   end,
 
   results = function(list)
@@ -2602,6 +2704,10 @@ SERVICES.openrouter = {
 
   question = function(text)
     return '{"role":"user","content":' .. json.encode(text) .. '}'
+  end,
+
+  answer = function(text)
+    return '{"role":"assistant","content":' .. json.encode(text) .. '}'
   end,
 
   results = function(list)
@@ -2747,7 +2853,7 @@ local function describe_error(chat, status, code, message)
   elseif status == 408 then
     return name .. ' не дочекався відповіді моделі ' .. chat.title .. '. Спробуйте ще раз або виберіть швидшу модель.'
   elseif status == 413 then
-    return 'Розмова завелика. Закрийте вікно й відкрийте помічника знову.'
+    return 'Розмова завелика. Виберіть «Нова розмова» і поставте питання ще раз.'
   elseif code == 'quota_exceeded' then
     return 'Денний ліміт ' .. name .. ' вичерпано. Спробуйте завтра або виберіть іншу модель.'
   elseif code == 'enforced_spend_limit_reached' then
@@ -2771,7 +2877,7 @@ local function send(chat, is_needed)
   headers['User-Agent'] = 'SandFly-script/1.0'
   local body = service.body(chat)
   if #body > MAX_BODY then
-    fail('Розмова завелика. Закрийте вікно й відкрийте помічника знову.')
+    fail('Розмова завелика. Виберіть «Нова розмова» і поставте питання ще раз.')
   end
 
   local started = sf.clock()
@@ -2860,6 +2966,21 @@ local function ask(chat, world, question, is_needed)
   return result[2], result[3]
 end
 
+-- Що сказати ШІ, коли людина продовжує збережену розмову.
+local RESUMED = 'Це продовження збереженої розмови. Від неї лишилися тільки питання людини й твої відповіді. Відтоді налаштування могли змінитися, а твої зміни могли скасувати, тому не спирайся на значення з попередніх відповідей, а прочитай їх знову.'
+
+-- Шматки для chat.history зі збереженої розмови. Обірваної відповіді ШІ не пам'ятає і в незакритій.
+local function remembered(service, turns)
+  local history = {}
+  for _, turn in ipairs(turns) do
+    if not turn.cut then
+      history[#history + 1] = service.question(turn.question)
+      history[#history + 1] = service.answer(turn.answer)
+    end
+  end
+  return history
+end
+
 ---------------------------------------------------------------------------------------------------
 -- Вікно
 
@@ -2915,12 +3036,124 @@ local function run_undo()
   end
 end
 
+-- Вікна, які відкриваються поверх вікна помічника
+
+local over, over_first -- останнє з них і те, на що в ньому стає фокус
+
+local function open_over(form, first)
+  over, over_first = sf.ui.window(form), first
+  local opened_now = over
+  -- SandFly сама ставить тут фокус, але це можна вимкнути.
+  sf.sleep(1000)
+  if not opened_now.closed then
+    opened_now:focus(first)
+  end
+end
+
+local CUT_ANSWER = 'Відповідь обірвано: вона задовга.'
+local EARLIER = 'Раніші повідомлення'
+
+-- Питання й відповіді від from до найдавнішої, скільки вміщується в room частин вікна. Якщо
+-- вміщуються не всі, одна частина лишається для кнопки. Друге значення — скільки не вмістилося.
+local function earlier_items(turns, from, room)
+  local count = from * 2 <= room and from or math.max((room - 1) // 2, 0)
+  local items = {}
+  for i = from, from - count + 1, -1 do
+    local lines = to_lines(turns[i].answer)
+    if turns[i].cut then
+      lines[#lines + 1] = CUT_ANSWER
+    end
+    items[#items + 1] = { type = 'heading', label = turns[i].question }
+    items[#items + 1] = { type = 'label', label = shorten(table.concat(lines, '\n'), MAX_REQUEST - 100) }
+  end
+  return items, from - count
+end
+
+local function show_earlier(turns, from)
+  local items, rest = earlier_items(turns, from, MAX_ITEMS - 1)
+  items[1].id = 'first'
+  if rest > 0 then
+    items[#items + 1] = { type = 'button', label = EARLIER, close = true, onClick = function() show_earlier(turns, rest) end }
+  end
+  items[#items + 1] = { type = 'button', label = 'Закрити', close = true }
+  open_over({ title = EARLIER, items = items }, 'first')
+end
+
+-- Список збережених розмов. is_open(id) — чи відкрито цю розмову, choose(id) — її вибрали,
+-- deleted(id, none_left) — її видалили, а без id — видалили всі.
+local function show_talks(is_open, choose, deleted)
+  local function rows()
+    local result = {}
+    for i, talk in ipairs(read_talks()) do
+      result[i] = { value = talk.id, label = talk_title(talk) .. (is_open(talk.id) and '\nВідкрита зараз' or '') }
+    end
+    return result
+  end
+
+  local function delete(list, id)
+    local ok, err = pcall(function()
+      local agreed
+      if id then
+        local title
+        for _, talk in ipairs(read_talks()) do
+          title = talk.id == id and talk_title(talk) or title
+        end
+        agreed = title and confirm('Видалити розмову?', { title }, 'Видалити', 'Не видаляти')
+      else
+        agreed = confirm('Видалити всі розмови?', { 'Буде видалено всі збережені розмови: ' .. #read_talks() .. '.' },
+          'Видалити всі', 'Не видаляти')
+      end
+      if not agreed then
+        return
+      end
+      local rest = id and without_talk(read_talks(), id) or {}
+      local written, problem = write_talks(rest)
+      if not written then
+        error(problem, 0)
+      end
+      if #rest == 0 then
+        list:close()
+      end
+      deleted(id, #rest == 0)
+      if #rest > 0 then
+        list:set('talks', { items = rows() })
+        list:focus('talks')
+      end
+      sf.speak('Видалено', { interrupt = true })
+    end)
+    if not ok then
+      sf.speak(explain(err), { interrupt = true })
+    end
+  end
+
+  local found = rows()
+  open_over({
+    title = 'Розмови',
+    items = {
+      { type = 'items', id = 'talks', items = found, empty = 'Збережених розмов немає', actions = { 'Видалити' },
+        onSelect = function(id, form)
+          form:close()
+          choose(id)
+        end,
+        onAction = function(_, id, form) delete(form, id) end },
+      { type = 'label', label = 'Щоб видалити одну розмову, відкрийте на ній меню «Дії» й виберіть «Видалити».', visible = #found > 0 },
+      { type = 'button', label = 'Видалити всі розмови', visible = #found > 0, onClick = function(form) delete(form) end },
+      { type = 'button', label = 'Закрити', close = true },
+    },
+  }, 'talks')
+end
+
+---------------------------------------------------------------------------------------------------
+-- Вікно помічника
+
 local function open_window(choice)
   local form
   local service = choice.service
   local title = MODELS[choice.model] or choice.model
   local hide, changes = sf.settings.get('hideTexts') ~= false, sf.settings.get('allowChanges') == true
   local world, chat
+  local talk = sf.settings.get('openLastTalk') == true and read_talks()[1] or new_talk()
+  local unsaved = false -- чи не вдалося зберегти останню відповідь
   local turn = 0 -- номер питання: за ним видно, що відповідь уже не потрібна
   local busy = false
   local timer, deadline
@@ -2940,7 +3173,9 @@ local function open_window(choice)
     local label = waiting and 'Чекаю на відповідь від ' .. service.name .. ' ' .. title or 'Запитати'
     form:set('question', { enabled = not waiting })
     form:set('ask', { enabled = not waiting, label = label })
-    form:set('undo', { enabled = not waiting })
+    for _, id in ipairs({ 'earlier', 'talks', 'new', 'undo' }) do
+      form:set(id, { enabled = not waiting })
+    end
   end
 
   -- Показує відповідь або причину невдачі, ставить туди фокус і знову дає запитати.
@@ -2956,39 +3191,116 @@ local function open_window(choice)
     set_waiting(false)
   end
 
-  local function clear_answer()
+  -- Показує розмову: останню відповідь рядок за рядком, а нижче попередні, від новіших до давніших.
+  -- Повертає id першого рядка відповіді та id питання.
+  local function show_talk()
     for _, id in ipairs(shown) do
       form:remove(id)
     end
     shown = {}
+    local after = 'status'
+    local function add(item)
+      item.id = item.id or 'answer' .. #shown + 1
+      after = form:add(item, { after = after })
+      shown[#shown + 1] = after
+      return after
+    end
+
+    local turns = talk.turns
+    local last = turns[#turns]
+    local first, asked
+    if last then
+      local lines = to_lines(last.answer)
+      if last.cut then
+        lines[#lines + 1] = CUT_ANSWER
+      end
+      asked = add({ type = 'label', label = 'Ви запитали: ' .. last.question })
+      add({ type = 'heading', label = 'Відповідь' })
+      for _, line in ipairs(lines) do
+        local id = add({ type = 'label', label = line })
+        first = first or id
+      end
+      if unsaved then
+        add({ type = 'label', label = 'Цієї відповіді не збережено: у сховищі скрипту бракує місця.' })
+      end
+      add({ type = 'button', label = 'Копіювати питання й відповідь', onClick = function()
+        copy('Питання: ' .. last.question .. '\n\nВідповідь: ' .. table.concat(lines, '\n'))
+      end })
+    end
+    if #turns > 1 then
+      add({ type = 'heading', label = 'Раніше в цій розмові' })
+      local items, rest = earlier_items(turns, #turns - 1, MAX_ITEMS - OWN_ITEMS - #shown)
+      for _, item in ipairs(items) do
+        add(item)
+      end
+      if rest > 0 then
+        add({ type = 'button', id = 'earlier', label = EARLIER, onClick = function() show_earlier(turns, rest) end })
+      end
+    end
+    form:set('talks', { visible = has_talks() })
+    form:set('new', { visible = last ~= nil })
+    return first, asked
   end
 
-  -- Попередня відповідь лишається у вікні, доки не надійде ця: якщо запит не вдасться, вона не зникне.
+  -- Попередня відповідь лишається першою, доки не надійде ця: якщо запит не вдасться, вона не зникне.
   local function show_answer(question, text, cut)
-    local lines = to_lines(text)
-    if cut then
-      lines[#lines + 1] = 'Відповідь обірвано: вона задовга.'
-    end
-    clear_answer()
-    local last = 'status'
-    local function add(item)
-      item.id = 'answer' .. #shown + 1
-      last = form:add(item, { after = last })
-      shown[#shown + 1] = last
-      return last
-    end
-    add({ type = 'label', label = 'Ви запитали: ' .. question })
-    add({ type = 'heading', label = 'Відповідь' })
-    local first
-    for _, line in ipairs(lines) do
-      local id = add({ type = 'label', label = line })
-      first = first or id
-    end
-    add({ type = 'button', label = 'Копіювати питання й відповідь', onClick = function()
-      copy('Питання: ' .. question .. '\n\nВідповідь: ' .. table.concat(lines, '\n'))
-    end })
+    talk.turns[#talk.turns + 1] = { question = question, answer = trim(text), cut = cut or nil }
+    -- Відразу, а не під час закриття: тоді скрипт можуть вивантажити раніше.
+    unsaved = not save_talk(talk)
+    local first = show_talk()
     form:set('question', { value = '' })
     return first
+  end
+
+  -- Набраного в полі не чіпає: питання могли написати раніше, ніж вибрали розмову.
+  local function switch_to(other)
+    talk, chat, notes, unsaved = other, nil, {}, false
+    form:set('status', { visible = false })
+    local _, asked = show_talk()
+    return asked
+  end
+
+  local function focus_after(ms, id)
+    sf.sleep(ms)
+    if not form.closed and not busy then
+      form:focus(id)
+    end
+  end
+
+  local function start_new()
+    if not busy then
+      switch_to(new_talk())
+      focus_after(100, 'question')
+    end
+  end
+
+  local function choose_talk(id)
+    local asked = shown[1]
+    if id ~= talk.id then
+      for _, saved in ipairs(read_talks()) do
+        if saved.id == id then
+          asked = switch_to(saved)
+        end
+      end
+    end
+    -- Коли список закривається, SandFly сама повертає кудись фокус.
+    focus_after(1000, asked or 'question')
+  end
+
+  local function talk_deleted(id, none_left)
+    if not id or id == talk.id then
+      switch_to(new_talk())
+    end
+    if none_left then
+      form:set('talks', { visible = false })
+      form:focus('question')
+    end
+  end
+
+  local function open_talks()
+    if not busy then
+      show_talks(function(id) return id == talk.id end, choose_talk, talk_deleted)
+    end
   end
 
   local function show_problem(text)
@@ -3052,22 +3364,33 @@ local function open_window(choice)
       if not is_needed() then
         return
       end
-      chat = chat or {
-        service = service,
-        key = choice.key,
-        from_sandfly = choice.from_sandfly,
-        model = choice.model,
-        title = title,
-        changes = changes,
-        system = INSTRUCTIONS:format(changes and WITH_CHANGES or NO_CHANGES)
-          .. '\n\nПерелік екранів і пунктів\n\n' .. describe_screens(world.screens),
-        history = {},
-      }
+      if not chat then
+        chat = {
+          service = service,
+          key = choice.key,
+          from_sandfly = choice.from_sandfly,
+          model = choice.model,
+          title = title,
+          changes = changes,
+          system = INSTRUCTIONS:format(changes and WITH_CHANGES or NO_CHANGES)
+            .. '\n\nПерелік екранів і пунктів\n\n' .. describe_screens(world.screens),
+          history = remembered(service, talk.turns),
+        }
+        chat.resumed = #chat.history > 0
+        -- Меню й макросів, прочитаних в іншій розмові, ШІ в цій не бачив.
+        world.menus_text, world.macros_read = nil, nil
+      end
       local told = #notes
-      local text = told > 0 and 'Від скрипту: ' .. table.concat(notes, ' ') .. '\n\nПитання: ' .. question or question
+      local words = { chat.resumed and RESUMED or nil }
+      append(words, notes)
+      local text = #words > 0 and 'Від скрипту: ' .. table.concat(words, ' ') .. '\n\nПитання: ' .. question or question
       local answer, cut = ask(chat, world, text, is_needed)
       if answer then
-        table.move(notes, told + 1, #notes + told, 1)
+        if not cut then
+          -- Обірваної відповіді разом із питанням у розмові не лишається, тож сказати треба ще раз.
+          table.move(notes, told + 1, #notes + told, 1)
+          chat.resumed = false
+        end
         finish(show_answer, question, answer, cut)
       end
     end)
@@ -3084,12 +3407,15 @@ local function open_window(choice)
       { type = 'edit', id = 'question', hint = 'Ваше питання про SandFly', onSubmit = submit },
       { type = 'button', id = 'ask', label = 'Запитати', onClick = submit },
       { type = 'label', id = 'status', label = '', visible = false },
+      { type = 'button', id = 'talks', label = 'Розмови', visible = has_talks(), onClick = open_talks },
+      { type = 'button', id = 'new', label = 'Нова розмова', visible = #talk.turns > 0, onClick = start_new },
       { type = 'button', id = 'undo', label = 'Скасувати останню зміну', visible = #read_history() > 0, onClick = run_undo },
       { type = 'button', id = 'close', label = 'Закрити', close = true },
     },
     onClose = stop_timer,
   })
   opened, notes = form, {}
+  show_talk()
 
   -- У новому вікні SandFly сам ставить фокус, десь за пів секунди, і це буде поле. Але в його
   -- налаштуваннях це можна вимкнути. Якщо фокус уже на полі, цей виклик нічого не змінює.
@@ -3103,6 +3429,9 @@ sf.onCommand('open', function()
   local ok, err = pcall(function()
     if asking then
       asking:focus('line1')
+      return
+    elseif over and not over.closed then
+      over:focus(over_first)
       return
     elseif opened and not opened.closed then
       opened:focus('question')
