@@ -1,0 +1,34 @@
+{
+  "format": "sandfly-items",
+  "version": 1,
+  "description": "Відкриває розділ «Скрипти» в налаштуваннях SandFly.",
+  "macros": [
+    {
+      "name": "Відкрий скрипти",
+      "steps": [
+        { "type": "command", "command": "KEYCOMBO:keycombo_shortcut_other_open_talkback_settings" },
+        {
+          "type": "wait_until",
+          "condition": [
+            { "test": "app", "package": "io.github.aaron_gh.sandfly" },
+            { "test": "item", "label": "^Налаштування SandFly$", "regex": true }
+          ],
+          "timeout": 10000
+        },
+        {
+          "type": "repeat_while",
+          "condition": [{ "test": "item", "label": "^Мовлення$", "regex": true, "not": true }]
+        },
+        { "type": "act_item", "act": "scroll_backward" },
+        { "type": "end_repeat" },
+        {
+          "type": "repeat_while",
+          "condition": [{ "test": "item", "label": "^Скрипти$", "regex": true, "not": true }]
+        },
+        { "type": "act_item", "act": "scroll_forward" },
+        { "type": "end_repeat" },
+        { "type": "tap", "label": "Скрипти" }
+      ]
+    }
+  ]
+}
