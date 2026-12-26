@@ -1,9 +1,13 @@
 ---
 id: TASK-2
 title: Створити скрипт «Синхронізація з папкою»
-status: To Do
+status: In Progress
 assignee: []
 created_date: '2026-12-26T03:30:41Z'
+updated_date: '2026-12-26T04:13:06Z'
+field_updated_at:
+  status: '2026-12-26T04:10:15.919Z'
+  content: '2026-12-26T04:13:06.205Z'
 labels: []
 dependencies:
   - TASK-1
@@ -16,6 +20,9 @@ ordinal: 2000
 workflow_history:
   - at: '2026-12-26T03:30:43Z'
     status: To Do
+  - at: '2026-12-26T04:10:15Z'
+    from: To Do
+    status: In Progress
 ---
 
 ## Description
@@ -40,3 +47,22 @@ workflow_history:
 - [ ] #2 Перевірки на комп'ютері пройшли
 - [ ] #3 Сказано, що саме перевірено на телефоні, а що ні
 <!-- DOD:END -->
+
+## Implementation Plan
+
+<!-- SECTION:PLAN:BEGIN -->
+Частинами, кожну перевірити на телефоні, перш ніж братися за наступну.
+
+1. Стеження за папкою і встановлення скриптів (.lua, .zip), журнал phone-log.txt, голос про помилки, команда «Перевірити папку зараз». Файл scripts/folder-sync.lua, перевірки в tests/folder-sync.
+2. Макроси й жести з папки.
+3. Запис із телефону в папку, команда «Останні зміни».
+4. Заготовка sync-folder з AGENTS.md, повний опис для користувачів.
+<!-- SECTION:PLAN:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Перша частина плану готова, на телефоні не перевірена: scripts/folder-sync.lua, його опис і перевірки в tests/folder-sync.
+
+Команду «Останні зміни» ще не зроблено, вона в третій частині. Найменше певності з архівами .zip: код із них читається через java.util.TreeMap і java.lang.String, на телефоні цього не пробували.
+<!-- SECTION:NOTES:END -->

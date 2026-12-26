@@ -2,7 +2,7 @@
 id: doc-1
 title: Внутрішня будова SandFly для скриптів
 created_date: '2026-12-26T03:30:13Z'
-updated_date: '2026-12-26T04:06:28Z'
+updated_date: '2026-12-26T04:13:06Z'
 ---
 Що з'ясовано про внутрішню будову SandFly під час роботи над скриптами. Цього немає в офіційному довіднику, тому після оновлення SandFly воно може змінитися. Спершу шукайте потрібне в довіднику API, а сюди заглядайте, коли там відповіді немає.
 
@@ -134,6 +134,9 @@ https://github.com/aaron-gh/SandFly/blob/master/docs/reference/item-files.md
 На телефоні (Android 12, API 10) працюють: `ScriptPackage.read`, `ScriptStore` (`install` для нового скрипту й для оновлення, `find`, `remove`), `grantedAfter`, `ScriptLog.entries`, `LuaEngine.syntaxError`, `ItemFiles:import` для макросу, `exportMacros`, `exportGestureLayout` і `ItemFileReference.build`. Перевірено на файлі `.lua` без дозволів. Не перевірено: архів `.zip`, `codeFilesOf`, завантаження жестів із файлу.
 
 - Встановлений скрипт запускається відразу, а помилка під час його роботи з'являється в його журналі.
+- `ScriptLog.entries` дає найновіші записи першими. Після перезапуску SandFly журнал порожній.
+- `install` лише ставить перезапуск у чергу. Якщо скрипт замінює сам себе, старий код ще доходить до найближчої паузи, а далі працює новий.
+- Скрипт, який SandFly вимкнула через помилки, після `install` лишається вимкненим.
 - `ScriptPackage.read` вимагає в маніфесті `id`, `name`, `author`, `minApiVersion` і `testedApiVersion`. Без будь-якого з них файл відхилено.
 
 | Потрібне | Назва |
