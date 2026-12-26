@@ -2,7 +2,7 @@
 id: doc-1
 title: Внутрішня будова SandFly для скриптів
 created_date: '2026-12-26T03:30:13Z'
-updated_date: '2026-12-26T03:31:39Z'
+updated_date: '2026-12-26T03:58:32Z'
 ---
 Що з'ясовано про внутрішню будову SandFly під час роботи над скриптами. Цього немає в офіційному довіднику, тому після оновлення SandFly воно може змінитися. Спершу шукайте потрібне в довіднику API, а сюди заглядайте, коли там відповіді немає.
 
@@ -131,7 +131,9 @@ https://github.com/aaron-gh/SandFly/blob/master/docs/reference/item-files.md
 
 ## Встановлення скриптів зі скрипту
 
-На телефоні не перевірено, це має показати проба синхронізації.
+На телефоні (Android 12, API 10) працюють: `LuaEngine.syntaxError`, `ItemFiles:import` для макросу, `exportMacros`, `exportGestureLayout` і `ItemFileReference.build`. Встановлення, запуск і оновлення скрипту та його журнал ще не перевірено: це має показати проба синхронізації.
+
+- `ScriptPackage.read` вимагає в маніфесті `id`, `name`, `author`, `minApiVersion` і `testedApiVersion`. Без будь-якого з них файл відхилено.
 
 | Потрібне | Назва |
 |---|---|
@@ -142,7 +144,7 @@ https://github.com/aaron-gh/SandFly/blob/master/docs/reference/item-files.md
 | Журнал скрипту, до 300 останніх записів | `scripting.ScriptLog`, `entries(id)` |
 | Код встановленого скрипту | `scripting.ScriptStore`, `codeFilesOf(id)` |
 | Записати жести, макроси тощо у файл | `backup.ItemFiles`: `exportGestureLayout`, `exportGestureProfiles`, `exportMacros`, `exportApps` та інші |
-| Довідка з командами цього телефону | `backup.ItemFileReference`, `build(context)`. Розрахована на екран налаштувань, зі скрипту може не спрацювати |
+| Довідка з командами цього телефону | `backup.ItemFileReference`, `build(context)`. Розрахована на екран налаштувань, але зі скрипту на телефоні спрацювала, за 3,8 секунди |
 
 - `ScriptPackage.read` перевіряє маніфест, але не синтаксис решти коду.
 - `ScriptStore.update` не дає нових дозволів. Рахувати їх через `grantedAfter` і викликати `install`.
@@ -173,6 +175,7 @@ https://github.com/aaron-gh/SandFly/blob/master/docs/reference/item-files.md
 
 ## Дрібниці, на яких легко помилитися
 
+- `sf.vibrate` мовчки нічого не робить, якщо в SandFly вимкнено **Вібровідгук**, а звуки — якщо вимкнено **Звуковий відгук**. Тому про важливе скрипт має сказати голосом.
 - `json` перетворює порожній об'єкт `{}` на порожній список `[]`. Порожні об'єкти обробляти окремо.
 - `sf.files.read` читає лише текст до 1 МБ. Файли `.zip` читати через Java.
 - `sf.files.list` дає розмір і час зміни з точністю до секунди.

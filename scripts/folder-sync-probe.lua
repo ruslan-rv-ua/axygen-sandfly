@@ -17,9 +17,9 @@
 local manifest = {
   id = 'axygen.folder-sync-probe',
   name = 'Проба синхронізації',
-  version = '2026.12.24',
+  version = '2026.12.26',
   author = 'Ruslan Iskov',
-  description = 'Тимчасовий скрипт для перевірки. Встановлює й видаляє маленький тестовий скрипт, додає один макрос, пише журнал у папку SandFly і копіює його в буфер обміну. Нічого не говорить.',
+  description = 'Тимчасовий скрипт для перевірки. Встановлює й видаляє маленький тестовий скрипт, додає один макрос, пише журнал у папку SandFly і копіює його в буфер обміну. Каже, коли перевірку розпочато й закінчено.',
   homepage = 'https://github.com/ruslan-rv-ua/axygen-sandfly/blob/main/scripts/folder-sync-probe.md',
   minApiVersion = 8,
   testedApiVersion = 10,
@@ -27,7 +27,8 @@ local manifest = {
   -- clipboard: скопіювати журнал, коли перевірку закінчено.
   -- files: читати й записувати файли в папці SandFly.
   -- java: встановити скрипт і додати макрос. У sf цього немає.
-  permissions = { 'input', 'clipboard', 'files', 'java' },
+  -- speech: сказати, що перевірку розпочато й закінчено.
+  permissions = { 'input', 'clipboard', 'files', 'java', 'speech' },
   commands = {
     { id = 'probe', title = 'Проба синхронізації', menu = true },
   },
@@ -62,6 +63,16 @@ local function note(text)
   end
 end
 
+-- Каже про початок і кінець перевірки й чекає, доки фразу буде вимовлено. Результатів не промовляє.
+local function say(text)
+  local ok, spoken = pcall(sf.speak, text, { interrupt = true, wait = true })
+  if not ok then
+    note('Не вдалося сказати «' .. text .. '»: ' .. tostring(spoken))
+  elseif not spoken then
+    note('Фразу «' .. text .. '» перервано або мовлення вимкнено')
+  end
+end
+
 local function fail(text)
   error(text, 0)
 end
@@ -91,6 +102,7 @@ local function test_code(version)
     "  version = '" .. version .. "',",
     "  author = 'Ruslan Iskov',",
     '  minApiVersion = 1,',
+    '  testedApiVersion = 10,',
     '}',
     "print('" .. MARK .. version .. "')",
     "sf.setTimeout(function() error('" .. CRASH .. "') end, 200)",
@@ -291,11 +303,13 @@ end
 
 sf.onCommand('probe', function()
   if running then
+    say('Перевірка ще триває')
     return
   end
   running = true
   file_works = false
   lines = {}
+  say('Перевірку розпочато')
   local ok, err = pcall(run_checks)
   if not ok then
     note('Перевірка перервалася: ' .. tostring(err))
@@ -306,6 +320,8 @@ sf.onCommand('probe', function()
     note('Журнал не скопійовано в буфер обміну: ' .. tostring(problem))
   end
   running = false
-  -- Скрипт нічого не говорить. Дві короткі вібрації означають, що перевірку закінчено.
+  -- Вібрації не буде, якщо в SandFly вимкнено вібровідгук, тому головне повідомлення — голосом.
   sf.vibrate({ 80, 120, 80 })
+  say(copied and 'Перевірку закінчено. Журнал скопійовано'
+    or 'Перевірку закінчено, але журнал не скопійовано. Він є на сторінці скрипту')
 end)
