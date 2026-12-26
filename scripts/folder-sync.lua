@@ -17,14 +17,14 @@
 local manifest = {
   id = 'axygen.folder-sync',
   name = 'Синхронізація з папкою',
-  version = '2026.12.26.3',
+  version = '2026.12.26.4',
   author = 'Ruslan Iskov',
-  description = 'Стежить за папкою на телефоні й відразу переносить у SandFly скрипти, макроси й жести, які в ній з\'явилися або змінилися. Згоди не питає. Для тих, хто пише скрипти.',
+  description = 'Стежить за папкою на телефоні й відразу переносить у SandFly скрипти, макроси й жести, які в ній з\'явилися або змінилися. Згоди не питає. За командою записує в папку те, що є на телефоні. Для тих, хто пише скрипти.',
   homepage = 'https://github.com/ruslan-rv-ua/axygen-sandfly/blob/main/scripts/folder-sync.md',
   minApiVersion = 8,
   testedApiVersion = 10,
-  -- files: читати папку й писати в неї журнал.
-  -- java: встановлювати скрипти, макроси й жести, читати журнали скриптів. У sf цього немає.
+  -- files: читати папку, писати в неї журнал і те, що є на телефоні.
+  -- java: встановлювати й читати скрипти, макроси й жести, читати журнали скриптів. У sf цього немає.
   -- speech: відповідати на команду.
   -- dialogs: показувати помилки у вікні.
   permissions = { 'files', 'java', 'speech', 'dialogs' },
@@ -34,6 +34,8 @@ local manifest = {
   },
   commands = {
     { id = 'check', title = 'Перевірити папку зараз' },
+    { id = 'save', title = 'Записати з телефону в папку' },
+    { id = 'recent', title = 'Останні зміни' },
   },
 }
 
@@ -201,11 +203,14 @@ local function connect()
   return true
 end
 
-local function read_bytes(path)
+local function java_file(path)
   local File = java.import('java.io.File')
-  local file = path:sub(1, 1) == '/' and java.new(File, path)
+  return path:sub(1, 1) == '/' and java.new(File, path)
     or java.new(File, java.import('android.os.Environment'):getExternalStorageDirectory(), path)
-  return java.import('java.nio.file.Files'):readAllBytes(file:toPath())
+end
+
+local function read_bytes(path)
+  return java.import('java.nio.file.Files'):readAllBytes(java_file(path):toPath())
 end
 
 -- Перевіряє код Lua. ScriptPackage.read дивиться лише на маніфест.
@@ -232,8 +237,27 @@ local function check_syntax(path, kind, package)
   end
 end
 
+local function stamp_of(file)
+  return file.size .. ':' .. file.modified
+end
+
 local function save_done()
   sf.storage.set('done', done)
+end
+
+-- Помилки, які були в журналі скрипту раніше, до щойно встановленого чи записаного файлу не стосуються.
+local function skip_old_log(id)
+  seen[id] = seen[id] or os.time() * 1000
+  sf.storage.set('seen', seen)
+end
+
+-- Якщо цей скрипт є і в іншому файлі, його журнал тепер належить файлу path.
+local function own_log(path, id)
+  for other_path, other in pairs(done) do
+    if other_path ~= path and other.id == id then
+      other.id = nil
+    end
+  end
 end
 
 -- Встановлює скрипт. Паузи потрібні, бо без перерви SandFly дозволяє працювати 2 секунди.
@@ -245,18 +269,11 @@ local function install_script(file, entry)
   local manifest_of = package:getManifest()
   local id = tostring(manifest_of:getId())
   local granted = sandfly.question:grantedAfter(sandfly.store:find(id), manifest_of:getPermissions())
-  -- Помилки, які були в журналі раніше, до цього файлу не стосуються.
-  seen[id] = seen[id] or os.time() * 1000
-  sf.storage.set('seen', seen)
+  skip_old_log(id)
   -- Без пауз до самого кінця: якщо це новий код цього скрипту, після паузи старий уже не працюватиме.
   sandfly.store:install(package, granted, true, nil)
   entry.id = id
-  -- Якщо цей скрипт є і в іншому файлі, його журнал тепер належить цьому.
-  for path, other in pairs(done) do
-    if path ~= file.path and other.id == id then
-      other.id = nil
-    end
-  end
+  own_log(file.path, id)
   return 'версія ' .. tostring(manifest_of:getVersion())
     .. (sandfly.store:find(id):getEnabled() and '' or '. Скрипт вимкнено в SandFly, тому він не працює')
 end
@@ -352,7 +369,7 @@ local FOLDERS = {
 local function process(file)
   local old = done[file.path]
   -- Записуємо до встановлення, щоб невдалий файл не встановлювати без кінця.
-  local entry = { stamp = file.size .. ':' .. file.modified, id = old and old.id, failed = true, told = {} }
+  local entry = { stamp = stamp_of(file), id = old and old.id, failed = true, told = {} }
   done[file.path] = entry
   save_done()
   local ok, summary, remarks = pcall(function()
@@ -429,7 +446,7 @@ local function look()
   end
   folder_missing = not found[1]
   if folder_missing then
-    return nil, 'У папці ' .. root() .. ' немає підпапок scripts, macros і gestures'
+    return nil, 'У папці ' .. root() .. ' немає підпапок scripts, macros і gestures. Їх створить команда «Записати з телефону в папку»'
   end
   -- Видалений файл забуваємо: якщо він повернеться, його треба встановити знову.
   local forgot = false
@@ -500,7 +517,7 @@ local function check()
   local files, why = look()
   local now, applied, incomplete = {}, 0, {}
   for _, file in ipairs(files or {}) do
-    local stamp = file.size .. ':' .. file.modified
+    local stamp = stamp_of(file)
     local entry = done[file.path]
     now[file.path] = stamp
     if (not entry or entry.stamp ~= stamp) and last_look[file.path] == stamp then
@@ -547,9 +564,353 @@ local function check()
   last_look = now
   collect_logs()
   if files and not files[1] then
-    why = 'Файлів у папці немає'
+    why = 'Файлів у папці немає. Їх додасть команда «Записати з телефону в папку»'
   end
   return files ~= nil or why ~= nil, why
+end
+
+-- Що записувати з телефону. name: поле, за яким SandFly впізнає той самий запис.
+local KINDS = {
+  { key = 'macros', export = 'exportMacros', name = 'name', folder = 'macros' },
+  { key = 'gestureProfiles', export = 'exportGestureProfiles', name = 'name', folder = 'gestures' },
+  { key = 'apps', export = 'exportApps', name = 'package', folder = 'gestures' },
+}
+
+local function new_json(text)
+  return java.new(java.import('org.json.JSONObject'), text)
+end
+
+-- Замінює в командах внутрішні номери макросів і профілів назвами: номери діють лише на цьому телефоні.
+local function with_names(text, names)
+  return (text:gsub('"([%u_]+:)([^"\\]+)"', function(prefix, id)
+    local name = names[prefix .. id]
+    return name and '"' .. prefix .. name .. '"'
+  end))
+end
+
+-- Додає в names назви записів зі списку: 'MACRO:номер' -> назва для JSON. Повертає назви, які повторюються.
+local function add_names(names, prefix, list)
+  local times = {}
+  for _, item in ipairs(list or {}) do
+    times[item.name] = (times[item.name] or 0) + 1
+  end
+  for _, item in ipairs(list or {}) do
+    if item.id and times[item.name] == 1 and item.name == item.name:match('^%s*(.-)%s*$') then
+      names[prefix .. item.id] = json.encode(item.name):sub(2, -2)
+    end
+  end
+  return times
+end
+
+-- Макроси, профілі жестів, жести в додатках і основні жести, які зараз є на телефоні.
+local function read_phone()
+  local items, service = sandfly.items, sandfly.service
+  local raw, names, times = {}, {}, {}
+  for _, kind in ipairs(KINDS) do
+    raw[kind.key] = tostring(items[kind.export](items, service, nil))
+    sf.sleep(10)
+  end
+  local layout = tostring(items:exportGestureLayout(service))
+  sf.sleep(10)
+  times.macros = add_names(names, 'MACRO:', json.decode(raw.macros).macros)
+  times.gestureProfiles = add_names(names, 'GESTURE_PROFILE:', json.decode(raw.gestureProfiles).gestureProfiles)
+  local phone = { names = names }
+  for _, kind in ipairs(KINDS) do
+    local list, by_name = new_json(with_names(raw[kind.key], names)):getJSONArray(kind.key), {}
+    phone[kind.key] = { list = {}, by_name = by_name }
+    for i = 0, whole(list:length()) - 1 do
+      local object = list:getJSONObject(i)
+      local name = object:getString(kind.name)
+      object:remove('id')
+      local item = { name = name, title = object:optString('name'), text = object:toString(),
+        twice = times[kind.key] and times[kind.key][name] > 1 }
+      by_name[name] = item
+      table.insert(phone[kind.key].list, item)
+    end
+    sf.sleep(10)
+  end
+  phone.layout = new_json(with_names(layout, names)):getJSONArray('gestureProfiles'):getJSONObject(0)
+  return phone
+end
+
+local function same(a, b)
+  if type(a) ~= 'table' or type(b) ~= 'table' then
+    return a == b
+  end
+  for key, value in pairs(a) do
+    if not same(value, b[key]) then
+      return false
+    end
+  end
+  for key in pairs(b) do
+    if a[key] == nil then
+      return false
+    end
+  end
+  return true
+end
+
+-- Жести без тих, які SandFly пропускає, бо вони нічого не змінюють.
+local function gestures_of(text)
+  local item = json.decode(text)
+  for key, command in pairs(item.gestures or {}) do
+    if command == '' or command == 'DEFAULT' or command == 'GESTURE_PROFILE_DEFAULT' then
+      item.gestures[key] = nil
+    end
+  end
+  item.id = nil
+  return item
+end
+
+-- Чи те саме у файлі й на телефоні. Макроси порівнює сама SandFly: у файлі можна не писати всіх полів.
+local function same_item(kind, text, item)
+  if kind.key ~= 'macros' then
+    return same(gestures_of(text), gestures_of(item.text))
+  end
+  local ours, theirs = new_json(text), new_json(item.text)
+  ours:remove('id')
+  ours:remove('shortcut')
+  if not ours:has('folder') then
+    theirs:remove('folder')
+  end
+  local function parsed(object)
+    return sandfly.macros.INSTANCE:macroFromJson('[{"id":"x",' .. object:toString():sub(2) .. ']')
+  end
+  local a, b = parsed(ours), parsed(theirs)
+  return a and b and a:equals(b)
+end
+
+-- Файл із заміненими записами. Решта його вмісту лишається. changes: список -> { номер -> текст запису }.
+local function rebuilt(object, changes)
+  local plain, parts = json.decode(object:toString()), {}
+  local keys = object:names()
+  for i = 0, whole(keys:length()) - 1 do
+    local key = keys:getString(i)
+    local list, inner, text = object:optJSONArray(key), object:optJSONObject(key), nil
+    if changes[key] then
+      local items = {}
+      for n = 0, whole(list:length()) - 1 do
+        items[#items + 1] = changes[key][n] or list:getJSONObject(n):toString()
+      end
+      text = '[' .. table.concat(items, ',') .. ']'
+    elseif list or inner then
+      text = (list or inner):toString()
+    else
+      text = plain[key] == nil and 'null' or json.encode(plain[key])
+    end
+    parts[#parts + 1] = json.encode(key) .. ':' .. text
+  end
+  return new_json('{' .. table.concat(parts, ',') .. '}'):toString(2) .. '\n'
+end
+
+local function new_file(key, text)
+  return new_json('{"format":"sandfly-items","version":1,"' .. key .. '":[' .. text .. ']}'):toString(2) .. '\n'
+end
+
+-- Назва файлу без знаків, яких не приймає Windows.
+local function file_name(name)
+  name = name:gsub('[\\/:*?"<>|%c]', ' '):gsub('%s+', ' ')
+  local cut = utf8.offset(name, 51)
+  name = (cut and name:sub(1, cut - 1) or name):gsub('^[%s.]+', ''):gsub('[%s.]+$', '')
+  local upper = name:upper():match('^[^.]*')
+  if upper == 'CON' or upper == 'PRN' or upper == 'AUX' or upper == 'NUL' or upper:match('^COM%d$') or upper:match('^LPT%d$') then
+    name = '_' .. name
+  end
+  return name ~= '' and name or 'Без назви'
+end
+
+-- Записує в папку те, що є на телефоні. Повертає назви записаних файлів і скільки не записано.
+local function save(files)
+  local saved, skipped = {}, 0
+
+  -- Без пауз SandFly дозволяє працювати 2 секунди. Запис може тривати довше, ніж чекає busy.
+  local function pause()
+    busy_since = sf.clock()
+    sf.sleep(10)
+  end
+
+  local function skip(label, reason)
+    skipped = skipped + 1
+    note('НЕ ЗАПИСАНО ' .. label .. ': ' .. reason)
+    add_problem(label, 'не записано з телефону. ' .. reason)
+  end
+
+  -- Записує файл і відразу позначає обробленим, щоб не переносити його назад на телефон.
+  local function put(folder, name, write, id)
+    local path = root() .. '/' .. folder .. '/' .. name
+    local label = (folder == 'scripts' and '' or folder .. '/') .. name
+    local ok, err = pcall(function()
+      write(path)
+      for _, file in ipairs(sf.files.list(root() .. '/' .. folder)) do
+        if file.name == name then
+          done[path] = { stamp = stamp_of(file), id = id, told = {} }
+        end
+      end
+      save_done()
+    end)
+    if not ok then
+      return skip(label, clean(err))
+    end
+    forget_problems(function(item) return item.file == label end)
+    saved[#saved + 1] = label
+  end
+
+  local function put_text(folder, name, text)
+    put(folder, name, function(path) sf.files.write(path, text) end)
+  end
+
+  -- Файл з помилкою людина ще править, тому його не чіпаємо.
+  local function broken(file)
+    local entry = done[file.path]
+    return not entry or entry.failed or entry.stamp ~= stamp_of(file)
+  end
+
+  for _, from in ipairs(FOLDERS) do
+    java_file(root() .. '/' .. from.folder):mkdirs()
+  end
+
+  -- Скрипти.
+  local TreeMap, String = java.import('java.util.TreeMap'), java.import('java.lang.String')
+  local function same_code(path, code)
+    local other = sandfly.package:read(read_bytes(path)):getFiles()
+    if whole(other:size()) ~= whole(code:size()) then
+      return false
+    end
+    local sorted = java.new(TreeMap, code)
+    local name = sorted:firstKey()
+    while name do
+      local bytes = other:get(name)
+      -- ISO-8859-1 має знак для кожного байта, тому порівняння точне.
+      if not bytes or not java.new(String, sorted:get(name), 'ISO-8859-1'):equals(java.new(String, bytes, 'ISO-8859-1')) then
+        return false
+      end
+      name = sorted:higherKey(name)
+    end
+    return true
+  end
+  local scripts = sandfly.store:all()
+  for i = 0, whole(scripts:size()) - 1 do
+    pause()
+    local id = tostring(scripts:get(i):getManifest():getId())
+    local ok, err = pcall(function()
+      local code = sandfly.store:codeFilesOf(id)
+      local count = whole(code:size())
+      if count == 0 then
+        return
+      end
+      local kind = count > 1 and 'zip' or 'lua'
+      local target, namesake
+      for _, file in ipairs(files) do
+        if file.from.folder == 'scripts' and file.kind == kind then
+          if done[file.path] and done[file.path].id == id then
+            target = file
+          elseif file.name:lower() == id .. '.' .. kind then
+            namesake = file
+          end
+        end
+      end
+      if target and broken(target) then
+        return skip(target.label, 'У файлі помилка. Виправте або видаліть його')
+      elseif not target and namesake then
+        return skip(namesake.label, 'У цьому файлі щось інше. Виправте, перейменуйте або видаліть його')
+      elseif target and same_code(target.path, code) then
+        return
+      end
+      local name = target and target.name or id .. '.' .. kind
+      put('scripts', name, function(path)
+        local buffer = java.new(java.import('java.io.ByteArrayOutputStream'))
+        java.import(SCRIPTING .. 'ScriptFiles').INSTANCE:write(code, buffer)
+        local stream = java.new(java.import('java.io.FileOutputStream'), java_file(path))
+        buffer:writeTo(stream)
+        stream:close()
+        skip_old_log(id)
+        own_log(path, id)
+      end, id)
+    end)
+    if not ok then
+      skip(id, clean(err))
+    end
+  end
+
+  -- Макроси й жести. Спершу оновлюємо записи там, де вони вже є.
+  pause()
+  local phone = read_phone()
+  local main
+  for _, file in ipairs(files) do
+    if file.kind == 'json' and not file.name:find('sync-conflict', 1, true) then
+      pause()
+      local is_main = file.from.folder == 'gestures' and file.name:lower() == 'main.json'
+      main = main or is_main
+      local ok, object = pcall(function()
+        return new_json((sf.files.read(file.path) or ''):match('{.*}') or '')
+      end)
+      local changes, changed = {}, false
+      local function change(key, index, text, old)
+        -- Номер із файлу лишаємо: на нього можуть посилатися інші записи цього файлу.
+        local id = old:optString('id')
+        changes[key] = changes[key] or {}
+        changes[key][index] = id ~= '' and '{"id":' .. json.encode(id) .. ',' .. text:sub(2) or text
+        changed = true
+      end
+      local names = setmetatable({}, { __index = phone.names })
+      if ok then
+        add_names(names, 'MACRO:', json.decode(object:toString()).macros)
+      end
+      for _, kind in ipairs(KINDS) do
+        local list = ok and object:optJSONArray(kind.key)
+        for i = 0, list and whole(list:length()) - 1 or -1 do
+          local old = list:optJSONObject(i)
+          if old and is_main and kind.key == 'gestureProfiles' then
+            if i == 0 and not same(gestures_of(with_names(old:toString(), names)).gestures,
+                gestures_of(phone.layout:toString()).gestures) then
+              change(kind.key, i, '{"name":' .. json.encode(old:optString('name')) .. ',"gestures":'
+                .. phone.layout:getJSONObject('gestures'):toString() .. '}', old)
+            end
+          elseif old then
+            local item = phone[kind.key].by_name[old:optString(kind.name):match('^%s*(.-)%s*$')]
+            if item then
+              item.kept = true
+              if not item.twice and not same_item(kind, with_names(old:toString(), names), item) then
+                change(kind.key, i, item.text, old)
+              end
+            end
+          end
+        end
+      end
+      if broken(file) then
+        if changed or not ok then
+          skip(file.label, 'У файлі помилка. Виправте або видаліть його')
+        end
+      elseif changed then
+        put_text(file.from.folder, file.name, rebuilt(object, changes))
+      end
+    end
+  end
+  if not main then
+    put_text('gestures', 'main.json', new_file('gestureProfiles', '{"name":' .. json.encode(phone.layout:getString('name'))
+      .. ',"gestures":' .. phone.layout:getJSONObject('gestures'):toString() .. '}'))
+  end
+
+  -- Решта — кожен запис в окремий файл.
+  for _, kind in ipairs(KINDS) do
+    for _, item in ipairs(phone[kind.key].list) do
+      if item.twice then
+        skip(kind.folder .. '/' .. file_name(item.name), 'На телефоні кілька записів із назвою «' .. item.name
+          .. '». Дайте їм різні назви')
+      elseif not item.kept then
+        pause()
+        local base = file_name(item.title ~= '' and item.title or item.name)
+        local name, number = base .. '.json', 1
+        -- Телефон і Windows не розрізняють великих і малих літер, тому наявність файлу перевіряє сам телефон.
+        while java_file(root() .. '/' .. kind.folder .. '/' .. name):exists() do
+          number = number + 1
+          name = base .. ' (' .. number .. ').json'
+        end
+        put_text(kind.folder, name, new_file(kind.key, item.text))
+      end
+    end
+  end
+  return saved, skipped
 end
 
 -- Якщо SandFly зупинила перевірку посередині, за хвилину вважаємо її закінченою.
@@ -611,11 +972,76 @@ local function check_now()
   end
 end
 
+-- Записує з телефону в папку. Спершу переносить на телефон те, що змінено в папці, щоб не затерти його.
+local function save_now()
+  sf.storage.remove('trouble')
+  if not check_twice() then
+    return
+  end
+  busy_since = sf.clock()
+  local ok, saved, skipped = pcall(function()
+    local files = look()
+    if not files and not folder_missing then
+      return {}, 1
+    end
+    return save(files or {})
+  end)
+  busy_since = nil
+  if not ok then
+    add_problem(nil, 'Не вдалося записати з телефону в папку. ' .. clean(saved))
+    note('ПОМИЛКА запису з телефону: ' .. clean(saved))
+  elseif saved[1] then
+    write_log(line('Записано з телефону файлів: ' .. #saved) .. '  ' .. table.concat(saved, '\n  ') .. '\n')
+    sf.speak('Записано файлів: ' .. #saved)
+  elseif skipped == 0 then
+    sf.speak('У папці вже все є')
+  end
+  show_problems()
+end
+
+-- Показує останні рядки журналу про перенесення й помилки, найновіші перші.
+local function show_recent()
+  local ok, text = pcall(sf.files.read, root() .. '/phone-log.txt')
+  if not ok then
+    sf.speak('Не вдалося прочитати журнал')
+    return
+  end
+  local lines = {}
+  for month, day, time, what in ('\n' .. (text or '')):gmatch('\n%d%d%d%d%-(%d%d)%-(%d%d) (%d%d:%d%d):%d%d ([^\n]+)') do
+    if what:find('^Встановлено') or what:find('^ПОМИЛКА') or what:find('^НЕ ') or what:find('^Файл змінено')
+      or what:find('^Записано') or what:find('^%S.-, ERROR: ') then
+      lines[#lines + 1] = day .. '.' .. month .. ' ' .. time .. ', ' .. what
+    end
+  end
+  if not lines[1] then
+    sf.speak('Змін ще не було')
+    return
+  end
+  local items = {}
+  for i = #lines, math.max(1, #lines - MAX_SHOWN + 1), -1 do
+    items[#items + 1] = { type = 'label', label = lines[i] }
+  end
+  items[#items + 1] = { type = 'button', label = 'OK', close = true }
+  local shown, err = pcall(sf.ui.dialog, { title = 'Останні зміни', items = items })
+  if not shown and tostring(err):find('own screens', 1, true) then
+    sf.speak('Тут вікно не відкривається. Вийдіть із налаштувань SandFly')
+  elseif not shown then
+    sf.speak('Не вдалося показати вікно')
+    sf.log.error('Не вдалося показати вікно: ' .. clean(err))
+  end
+end
+
 sf.onCommand('check', function()
   by_command = true
   check_now()
   by_command = false
 end)
+sf.onCommand('save', function()
+  by_command = true
+  save_now()
+  by_command = false
+end)
+sf.onCommand('recent', show_recent)
 sf.onSettingChange(check_now)
 sf.run(check_twice)
 sf.setInterval(guarded, CHECK_EVERY)

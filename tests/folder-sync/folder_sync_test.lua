@@ -21,23 +21,38 @@ local function object(methods)
   return setmetatable(methods, { __tostring = function() return '__jobject__: 0x1' end })
 end
 
--- Читає JSON так, як org.json на телефоні: об'єкт і список мають методи Java.
-local function parse_json(text)
+local function quote(text)
+  return '"' .. text:gsub('[\\"]', '\\%0'):gsub('\n', '\\n') .. '"'
+end
+
+-- Читає JSON так, як org.json на телефоні: об'єкт і список мають методи Java, порядок полів зберігається.
+local parse_json
+function parse_json(text)
   local at = 1
   local function fail() error('org.json.JSONException: Unterminated object at character ' .. at, 0) end
   local value
   local function skip() at = text:find('[^%s]', at) or #text + 1 end
   local function string_value()
-    local stop = text:find('"', at + 1, true) or fail()
-    local result = text:sub(at + 1, stop - 1)
-    at = stop + 1
-    return result
+    local result = {}
+    at = at + 1
+    while text:sub(at, at) ~= '"' do
+      if at > #text then fail() end
+      if text:sub(at, at) == '\\' then at = at + 1 end
+      result[#result + 1] = text:sub(at, at)
+      at = at + 1
+    end
+    at = at + 1
+    return table.concat(result)
+  end
+  local function write(item)
+    if type(item) == 'table' then return item:toString() end
+    return type(item) == 'string' and quote(item) or tostring(item)
   end
   function value()
     skip()
     local first = text:sub(at, at)
     if first == '{' or first == '[' then
-      local start, map, list = at, {}, first == '[' and {} or nil
+      local map, keys, list = {}, {}, first == '[' and {} or nil
       at = at + 1
       skip()
       while text:sub(at, at) ~= (list and ']' or '}') do
@@ -50,19 +65,38 @@ local function parse_json(text)
           skip()
           if text:sub(at, at) ~= ':' then fail() end
           at = at + 1
+          if map[key] == nil then keys[#keys + 1] = key end
           map[key] = value()
         end
         skip()
         if text:sub(at, at) == ',' then at = at + 1 skip() end
       end
       at = at + 1
-      local raw = text:sub(start, at - 1)
       if list then
         return object({ list = list, length = function() return #list end,
+          toString = function()
+            local parts = {}
+            for i, item in ipairs(list) do parts[i] = write(item) end
+            return '[' .. table.concat(parts, ',') .. ']'
+          end,
+          getString = function(_, i) return assert(list[i + 1]) end,
           optJSONObject = function(_, i) local item = list[i + 1] return type(item) == 'table' and item.map and item or nil end,
-          getJSONObject = function(_, i) return list[i + 1] end })
+          getJSONObject = function(_, i) return assert(list[i + 1]) end })
       end
-      return object({ map = map, toString = function() return raw end,
+      return object({ map = map,
+        toString = function()
+          local parts = {}
+          for _, key in ipairs(keys) do parts[#parts + 1] = quote(key) .. ':' .. write(map[key]) end
+          return '{' .. table.concat(parts, ',') .. '}'
+        end,
+        names = function() return parse_json(#keys > 0 and '["' .. table.concat(keys, '","') .. '"]' or '[]') end,
+        has = function(_, key) return map[key] ~= nil end,
+        remove = function(_, key)
+          map[key] = nil
+          for i, name in ipairs(keys) do if name == key then table.remove(keys, i) end end
+        end,
+        optJSONObject = function(_, key) local item = map[key] return type(item) == 'table' and item.map and item or nil end,
+        getJSONObject = function(_, key) return assert(map[key]) end,
         optJSONArray = function(_, key) local item = map[key] return type(item) == 'table' and item.list and item or nil end,
         getJSONArray = function(_, key) return assert(map[key]) end,
         optString = function(_, key) return tostring(map[key] or '') end,
@@ -73,16 +107,27 @@ local function parse_json(text)
     local word = text:match('^[%w.+-]+', at) or fail()
     at = at + #word
     if word == 'true' or word == 'false' then return word == 'true' end
-    return tonumber(word) or fail()
+    return math.tointeger(word) or tonumber(word) or fail()
   end
   return value()
+end
+
+-- Те саме, але звичайними таблицями, як json.decode у скриптах.
+local function decode(text)
+  local function plain(item)
+    if type(item) ~= 'table' then return item end
+    local result = {}
+    for key, value in pairs(item.map and item.list == nil and item.map or item.list) do result[key] = plain(value) end
+    return result
+  end
+  return plain(parse_json(text))
 end
 
 -- Телефон: файли, SandFly з її сховищем скриптів і годинник, який рухається лише від пауз.
 local function phone(options)
   local P = { files = {}, scripts = {}, logs = {}, said = {}, storage = {}, now = 1000000, installs = 0,
     settings = { folder = 'SandFly' }, access = true, folder = true,
-    macros = {}, profiles = {}, layout = {}, imports = 0 }
+    macros = {}, profiles = {}, layout = {}, apps = {}, twins = {}, imports = 0 }
   for key, value in pairs(options or {}) do
     P[key] = value
   end
@@ -144,15 +189,51 @@ local function phone(options)
     return manifest
   end
 
+  -- Map із вмістом файлів. Вміст — масив байтів, тож у Lua це об'єкт, а не текст.
+  local function java_map(files)
+    local count = 0
+    for _ in pairs(files) do count = count + 1 end
+    return { raw = files, size = function() return count end,
+      get = function(_, name) return files[name] and object({ text = files[name] }) end }
+  end
+
+  -- Макроси й профілі SandFly віддає з внутрішніми номерами, і команди теж посилаються на номери.
+  local function number(name) return 'n' .. name:gsub('.', function(char) return ('%02x'):format(char:byte()) end) end
+  local function numbered(text)
+    return (text:gsub('"MACRO:([^"]+)"', function(name) return P.macros[name] and '"MACRO:' .. number(name) .. '"' end))
+  end
+  local function gestures_json(gestures)
+    local keys = {}
+    for key, command in pairs(gestures) do keys[#keys + 1] = quote(key) .. ':' .. quote(command) end
+    table.sort(keys)
+    return '{' .. table.concat(keys, ',') .. '}'
+  end
+  local function sorted(map)
+    local names, i = {}, 0
+    for name in pairs(map) do names[#names + 1] = name end
+    table.sort(names)
+    return function() i = i + 1 return names[i], map[names[i]] end
+  end
+
   local store = {}
   function store:find(id)
     local script = P.scripts[id]
     return script and { getEnabled = function() return script.enabled end } or nil
   end
+  function store:all()
+    local ids = {}
+    for id in pairs(P.scripts) do ids[#ids + 1] = id end
+    table.sort(ids)
+    return { size = function() return #ids end, get = function(_, i)
+      return { getManifest = function() return { getId = function() return ids[i + 1] end } end }
+    end }
+  end
+  function store:codeFilesOf(id) return java_map(P.scripts[id].code) end
   function store:install(package, _, enabled)
     P.installs = P.installs + 1
     local old = P.scripts[package.manifest.id]
-    P.scripts[package.manifest.id] = { version = package.manifest.version, enabled = not old and enabled or old and old.enabled }
+    P.scripts[package.manifest.id] = { version = package.manifest.version, enabled = not old and enabled or old and old.enabled,
+      code = package.files }
   end
 
   local classes = {
@@ -165,10 +246,28 @@ local function phone(options)
     ItemFiles = { INSTANCE = {
       exportMacros = function()
         local list = {}
-        for name, steps in pairs(P.macros) do
-          list[#list + 1] = '{"id":"i","name":"' .. name .. '","steps":[' .. table.concat(steps, ',') .. ']}'
+        for name, steps in sorted(P.macros) do
+          list[#list + 1] = '{"id":"' .. number(name) .. '","name":' .. quote(name) .. ',"steps":[' .. table.concat(steps, ',') .. '],"folder":"Т"}'
         end
-        return '{"macros":[' .. table.concat(list, ',') .. ']}'
+        for _, name in ipairs(P.twins) do list[#list + 1] = '{"id":"t' .. #list .. '","name":' .. quote(name) .. ',"steps":[]}' end
+        return numbered('{"macros":[' .. table.concat(list, ',') .. ']}')
+      end,
+      exportGestureProfiles = function()
+        local list = {}
+        for name, gestures in sorted(P.profiles) do
+          list[#list + 1] = '{"id":"p-' .. name .. '","name":' .. quote(name) .. ',"gestures":' .. gestures_json(gestures) .. '}'
+        end
+        return numbered('{"gestureProfiles":[' .. table.concat(list, ',') .. '],"macros":[]}')
+      end,
+      exportGestureLayout = function()
+        return numbered('{"gestureProfiles":[{"name":"Жести SandFly","gestures":' .. gestures_json(P.layout) .. '}],"macros":[]}')
+      end,
+      exportApps = function()
+        local list = {}
+        for package, app in sorted(P.apps) do
+          list[#list + 1] = '{"package":"' .. package .. '","name":"' .. app.name .. '","gestures":' .. gestures_json(app.gestures) .. ',"keys":{}}'
+        end
+        return numbered('{"apps":[' .. table.concat(list, ',') .. ']}')
       end,
       import = function(_, _, text, layout)
         P.imports = P.imports + 1
@@ -183,7 +282,7 @@ local function phone(options)
         for _, macro in ipairs((json.map.macros or { list = {} }).list) do
           local steps = {}
           P.macros[macro.map.name] = steps
-          for _, step in ipairs(macro.map.steps.list) do
+          for _, step in ipairs(macro.map.steps and macro.map.steps.list or {}) do
             if step.map.type == 'command' then known(macro.map.name, step.map.command) end
             if step.map.type ~= 'невідомий' then steps[#steps + 1] = step:toString() end
           end
@@ -192,7 +291,7 @@ local function phone(options)
         for i, profile in ipairs((json.map.gestureProfiles or { list = {} }).list) do
           local target = {}
           for key, command in pairs(profile.map.gestures.map) do
-            if known(profile.map.name, command) then target[key] = command end
+            if command ~= 'DEFAULT' and known(profile.map.name, command) then target[key] = command end
           end
           if layout and i == 1 then
             for key, command in pairs(target) do P.layout[key] = command gestures = gestures + 1 end
@@ -217,7 +316,10 @@ local function phone(options)
     } },
     Macros = {
       INSTANCE = { macroFromJson = function(_, text)
-        return { getSteps = function() return parse_json(text).list[1].map.steps.list end }
+        local macro = parse_json(text).list[1]
+        assert(macro.map.id ~= '')
+        return { text = macro:toString(), getSteps = function() return macro.map.steps.list end,
+          equals = function(self, other) return self.text == other.text end }
       end },
       analyze = function(_, steps)
         local open
@@ -253,8 +355,8 @@ local function phone(options)
       local files = type(content) == 'table' and content or { ['main.lua'] = content }
       local manifest = manifest_of(files['main.lua'] or error('io.github.ManifestException: The zip has no main.lua', 0))
       return {
-        manifest = manifest,
-        getFiles = function() return files end,
+        manifest = manifest, files = files,
+        getFiles = function() return java_map(files) end,
         getManifest = function()
           return {
             getId = function() return manifest.id end,
@@ -264,7 +366,10 @@ local function phone(options)
         end,
       }
     end } },
-    File = {}, String = {}, TreeMap = {},
+    File = {}, String = {}, TreeMap = {}, ByteArrayOutputStream = {}, FileOutputStream = {},
+    ScriptFiles = { INSTANCE = { write = function(_, code, buffer)
+      buffer.content = code:size() == 1 and code.raw['main.lua'] or copy(code.raw)
+    end } },
     Environment = { getExternalStorageDirectory = function() return '' end },
     Files = { readAllBytes = function(_, path)
       P.reads = (P.reads or 0) + 1
@@ -340,7 +445,7 @@ local function phone(options)
           for path, file in pairs(P.files) do
             local name = path:sub(1, #folder + 1) == folder .. '/' and path:sub(#folder + 2)
             if name and not name:find('/') then
-              list[#list + 1] = { name = name, size = file.size or #file.text, modified = file.modified, folder = file.folder or false }
+              list[#list + 1] = { name = name, size = file.size or type(file.text) == 'string' and #file.text or 7, modified = file.modified, folder = file.folder or false }
             end
           end
           table.sort(list, function(a, b) return a.name < b.name end)
@@ -363,12 +468,27 @@ local function phone(options)
         end,
         new = function(class, a, b)
           if class == classes.File then
-            return { toPath = function() return b or a end }
+            local path = b or a
+            return { path = path, toPath = function() return path end, mkdirs = function() P.folder = true P.absent = nil end,
+              -- Телефон не розрізняє великих і малих літер. Тут досить латинських.
+              exists = function()
+                for name in pairs(P.files) do if name:lower() == path:lower() then return true end end
+                return false
+              end }
+          elseif class == classes.ByteArrayOutputStream then
+            return { writeTo = function(self, stream) stream.content = self.content end }
+          elseif class == classes.FileOutputStream then
+            return { close = function(self)
+              if P.no_space then error('java.io.IOException: No space left on device', 0) end
+              P.files[a.path] = { text = self.content, modified = P.now }
+            end }
           elseif class == classes.JSONObject then
             return parse_json(a)
           elseif class == classes.String then
-            return object({ toString = function() return a.text end })
+            return object({ text = a.text, toString = function() return a.text end,
+              equals = function(self, other) return self.text == other.text end })
           end
+          a = a.raw
           local names = {}
           for name in pairs(a) do names[#names + 1] = name end
           table.sort(names)
@@ -382,6 +502,7 @@ local function phone(options)
         end,
       }
     end
+    env.json = { decode = decode, encode = function(item) return type(item) == 'string' and quote(item) or tostring(item) end }
     env.os = setmetatable({ time = function() return P.now end }, { __index = os })
     assert(loadfile(SCRIPT, 't', env))()
 
@@ -404,6 +525,8 @@ local function phone(options)
       time = stop
     end
     function self:command() spawn(commands.check) self:wait(2500) end
+    function self:save() spawn(commands.save) self:wait(8000) end
+    function self:recent() spawn(commands.recent) self:wait(100) end
     function self:set_folder(folder) self.settings.folder = folder spawn(hooks.setting) self:wait(2500) end
   end
 
@@ -614,10 +737,10 @@ do -- немає доступу, папки, дозволу, внутрішні�
   P:wait(9000)
   same(P:window(), '', 'немає папки: сам не каже')
   P:command()
-  same(P:window(), 'У папці SandFly немає підпапок scripts, macros і gestures', 'немає папки: вікно на команду')
+  same(P:window(), 'У папці SandFly немає підпапок scripts, macros і gestures. Їх створить команда «Записати з телефону в папку»', 'немає папки: вікно на команду')
   P.folder = true
   P:command()
-  same(P:speech(), 'Файлів у папці немає', 'порожня папка')
+  same(P:speech(), 'Файлів у папці немає. Їх додасть команда «Записати з телефону в папку»', 'порожня папка')
   P:put(WEATHER, script('a.weather', '1'))
   P:command()
   same(P:speech(), 'Перенесено файлів: 1', 'команда встановлює')
@@ -733,6 +856,170 @@ do -- немає однієї підпапки
   P:put('SandFly/macros/a.json', macro('А', run('NEXT')))
   P:command()
   same(P:speech() .. P:window(), 'Перенесено файлів: 1', 'без однієї підпапки решта працює')
+end
+
+local function text_of(P, path) return P.files['SandFly/' .. path] and P.files['SandFly/' .. path].text or 'НЕМАЄ ФАЙЛУ' end
+
+do -- запис із телефону в порожню пам'ять
+  local P = phone({ folder = false })
+  P.scripts['a.one'] = { version = '1', enabled = true, code = { ['main.lua'] = script('a.one', '1') } }
+  P.scripts['a.two'] = { version = '1', enabled = true, code = { ['main.lua'] = script('a.two', '1'), ['b.lua'] = 'return 1' } }
+  P.macros['Б'] = { run('NEXT') }
+  P.macros['А/1: "x"'] = { run('MACRO:Б') }
+  P.macros['main'] = {}
+  P.profiles['main'] = { up = 'MACRO:Б' }
+  P.apps['com.x'] = { name = 'Пошта', gestures = { up = 'NEXT' } }
+  P.layout.up = 'MACRO:Б'
+  P:save()
+  same(P:speech() .. P:window(), 'Записано файлів: 8', 'записано все')
+  same(text_of(P, 'scripts/a.one.lua'), script('a.one', '1'), 'скрипт з одного файлу')
+  same(text_of(P, 'scripts/a.two.zip')['b.lua'], 'return 1', 'скрипт з кількох файлів — архів')
+  has(text_of(P, 'macros/А 1 x.json'), '"MACRO:Б"', 'макрос посилається за назвою, назва файлу без заборонених знаків')
+  check(not text_of(P, 'macros/Б.json'):find('"id"'), 'без внутрішніх номерів')
+  has(text_of(P, 'macros/main.json'), '"main"', 'макрос main')
+  has(text_of(P, 'gestures/main.json'), '"up":"MACRO:Б"', 'основні жести')
+  has(text_of(P, 'gestures/main.json'), 'Жести SandFly', 'у main.json основні жести, а не профіль')
+  has(text_of(P, 'gestures/main (2).json'), '"name":"main"', 'профіль із назвою main')
+  has(text_of(P, 'gestures/Пошта.json'), '"com.x"', 'жести в додатку')
+  local log = log_of(P)
+  has(log, 'Записано з телефону файлів: 8', 'журнал')
+  P:wait(20000)
+  same(P.installs + P.imports, 0, 'записане не переносить назад')
+  P:save()
+  same(P:speech(), 'У папці вже все є', 'удруге нічого не пише')
+  P.layout.up = 'NEXT'
+  P.macros['Б'] = { run('NEXT'), run('NEXT') }
+  P.scripts['a.two'].code['b.lua'] = 'return 2'
+  P:save()
+  same(P:speech(), 'Записано файлів: 3', 'лише змінене')
+  same(text_of(P, 'scripts/a.two.zip')['b.lua'], 'return 2', 'змінений архів')
+  P:log('a.one', 'ERROR', 'збій')
+  P:wait(4000)
+  same(P:window(), 'a.one.lua: помилка під час роботи. збій', 'записаний скрипт теж під наглядом')
+  P:recent()
+  local recent = P:window()
+  has(recent, 'a.one.lua, ERROR: збій|', 'останні зміни: спершу найновіше')
+  has(recent, 'Записано з телефону файлів: 3|', 'останні зміни: запис')
+  check(not recent:find('macros/Б'), 'без переліку файлів')
+end
+
+do -- запис у наявні файли
+  local P = phone()
+  local weather = script('a.w', '1')
+  P:put('SandFly/scripts/погода.lua', weather)
+  local own = '```json\n{"format":"sandfly-items","version":1,"description":"моє","macros":[{"id":"m","name":"А","steps":[' .. run('NEXT')
+    .. ']},{"id":"k","name":"В","steps":[' .. run('MACRO:m') .. ']}]}\n```'
+  P:put('SandFly/macros/мої.json', own)
+  P:put('SandFly/gestures/main.json', gestures('NEXT'))
+  P:put('SandFly/gestures/x.json', '{"gestureProfiles":[{"name":"П","gestures":{"up":"NEXT","down":"DEFAULT"}}]}')
+  -- Справжня SandFly перекладає номери з файлу на свої, підставна знає лише назви.
+  P.macros['m'] = {}
+  P:wait(5000)
+  P.macros['m'] = nil
+  P.profiles['П'].down = nil
+  P.macros['В'] = { run('MACRO:А') }
+  P:save()
+  same(P:window() .. P:speech(), 'У папці вже все є', 'те саме, але інакше записане, не чіпає')
+  same(text_of(P, 'macros/мої.json'), own, 'файл лишився, як був')
+  P.macros['А'] = { run('NEXT'), run('NEXT') }
+  P.scripts['a.w'].code = { ['main.lua'] = script('a.w', '2') }
+  P:save()
+  same(P:speech(), 'Записано файлів: 2', 'змінений макрос і скрипт')
+  local text = text_of(P, 'macros/мої.json')
+  has(text, '"description":"моє"', 'решта файлу лишається')
+  has(text, '{"id":"m","name":"А","steps":[' .. run('NEXT') .. ',' .. run('NEXT') .. ']', 'макрос оновлено, номер із файлу лишився')
+  has(text, '"MACRO:m"', 'інший макрос не зачеплено')
+  same(text_of(P, 'scripts/погода.lua'), script('a.w', '2'), 'скрипт записано у свій файл')
+  P.layout.down = 'NEXT'
+  P:save()
+  has(text_of(P, 'gestures/main.json'), '"down":"NEXT"', 'main.json доповнено')
+end
+
+do -- чого не записувати
+  local P = phone()
+  P:put('SandFly/scripts/w.lua', script('a.w', '1'))
+  P:put('SandFly/macros/a.json', macro('А', run('NEXT')))
+  P:wait(5000)
+  P:put('SandFly/scripts/w.lua', 'зіпсовано', 5)
+  P:put('SandFly/macros/a.json', macro('А', run('NEMA')), 5)
+  P:put('SandFly/macros/b.json', '{"macros":[', 5)
+  P:put('SandFly/scripts/a.z.lua', 'теж зіпсовано', 5)
+  P.scripts['a.z'] = { enabled = true, code = { ['main.lua'] = script('a.z', '1') } }
+  P.macros['А'] = { run('NEXT') }
+  P.twins = { 'Два', 'Два' }
+  P:wait(8000)
+  P:window()
+  P.macros['А'] = { run('NEXT'), run('NEXT') }
+  P.storage.done['SandFly/macros/a.json'].failed = true
+  P:start()
+  P:put('SandFly/macros/a.json', macro('А', run('NEMA')), 6)
+  P:save()
+  local window = P:window() .. '|' .. P:window()
+  same(text_of(P, 'scripts/w.lua'), 'зіпсовано', 'файлу з помилкою не чіпає')
+  same(text_of(P, 'scripts/a.z.lua'), 'теж зіпсовано', 'чужого файлу з такою назвою не чіпає')
+  same(text_of(P, 'macros/b.json'), '{"macros":[', 'нечитаного файлу не чіпає')
+  has(window, 'w.lua: не записано з телефону. У файлі помилка', 'пояснення про скрипт')
+  has(window, 'a.z.lua: не записано з телефону. У цьому файлі щось інше', 'пояснення про чужий файл')
+  has(window, 'кілька записів із назвою «Два»', 'однакові назви')
+end
+
+do -- макрос змінено на телефоні, а його файл із помилкою
+  local P = phone()
+  P:put('SandFly/macros/a.json', macro('А', run('NEXT'), '{"type":"невідомий"}'))
+  P:wait(8000)
+  P:window()
+  P:save()
+  has(text_of(P, 'macros/a.json'), 'невідомий', 'файлу, взятого не весь, не чіпає')
+  has(P:window(), 'macros/a.json: не записано з телефону', 'і каже про це')
+end
+
+do -- зміну з папки спершу переносить на телефон
+  local P = phone()
+  P:put('SandFly/macros/a.json', macro('А', run('NEXT')))
+  P:wait(5000)
+  P:put('SandFly/macros/a.json', macro('А', run('NEXT'), run('NEXT')), 5)
+  P:save()
+  same(#P.macros['А'], 2, 'зміну з папки не затерто')
+  same(P:window(), '', 'і про неї не каже як про помилку')
+end
+
+do -- назва вже зайнята файлом з іншим макросом
+  local P = phone()
+  P:put('SandFly/macros/Test.json', macro('Інший', run('NEXT')))
+  P:wait(5000)
+  P.macros['test'] = {}
+  P:save()
+  has(text_of(P, 'macros/Test.json'), 'Інший', 'чужий файл лишився')
+  has(text_of(P, 'macros/test (2).json'), '"test"', 'макрос записано під іншою назвою файлу')
+end
+
+do -- запис не вдався
+  local P = phone({ no_space = true })
+  P.scripts['a.one'] = { enabled = true, code = { ['main.lua'] = script('a.one', '1') } }
+  P:save()
+  has(P:window(), 'a.one.lua: не записано з телефону. No space left on device', 'немає місця')
+  same(P:speech(), 'Записано файлів: 1', 'решту записано')
+  P = phone({ access = false })
+  P:save()
+  same(P:speech(), '', 'без доступу до файлів вікно дає SandFly')
+end
+
+do -- останні зміни
+  local P = phone()
+  P:recent()
+  same(P:speech(), 'Змін ще не було', 'порожньо')
+  P:put(WEATHER, script('a.w', '1'))
+  P:wait(5000)
+  P:log('a.w', 'INFO', 'привіт')
+  P:wait(4000)
+  P.own_screen = true
+  P:recent()
+  same(P:speech(), 'Тут вікно не відкривається. Вийдіть із налаштувань SandFly', 'на екранах SandFly')
+  P.own_screen = nil
+  P:recent()
+  check(P.shown.items[1].label:find('^%d%d%.%d%d %d%d:%d%d, Встановлено weather.lua, версія 1$'), 'вигляд рядка: ' .. P.shown.items[1].label)
+  same(#P.shown.items, 2, 'записи скриптів не показує')
+  P:window()
 end
 
 do -- завеликий журнал
