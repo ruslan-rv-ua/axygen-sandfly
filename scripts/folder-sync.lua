@@ -1,4 +1,4 @@
--- Синхронізація з папкою: стежить за папкою на телефоні й сам установлює з неї скрипти.
+-- Синхронізація з папкою: стежить за папкою на телефоні й переносить із неї в SandFly скрипти, макроси й жести.
 -- Copyright (C) 2026 Ruslan Iskov
 --
 -- This program is free software: you can redistribute it and/or modify
@@ -17,38 +17,42 @@
 local manifest = {
   id = 'axygen.folder-sync',
   name = 'Синхронізація з папкою',
-  version = '2026.12.26.1',
+  version = '2026.12.26.2',
   author = 'Ruslan Iskov',
-  description = 'Стежить за папкою на телефоні й відразу встановлює скрипти, які в ній з\'явилися або змінилися. Згоди не питає. Для тих, хто пише скрипти.',
+  description = 'Стежить за папкою на телефоні й відразу переносить у SandFly скрипти, макроси й жести, які в ній з\'явилися або змінилися. Згоди не питає. Для тих, хто пише скрипти.',
   homepage = 'https://github.com/ruslan-rv-ua/axygen-sandfly/blob/main/scripts/folder-sync.md',
   minApiVersion = 8,
   testedApiVersion = 10,
   -- files: читати папку й писати в неї журнал.
-  -- java: встановлювати скрипти й читати їхні журнали. У sf цього немає.
+  -- java: встановлювати скрипти, макроси й жести, читати журнали скриптів. У sf цього немає.
   -- speech: відповідати на команду.
   -- dialogs: показувати помилки у вікні.
   permissions = { 'files', 'java', 'speech', 'dialogs' },
   settings = {
     { key = 'folder', type = 'text', title = 'Папка на телефоні', default = 'SandFly',
-      summary = 'Скрипти мають лежати в її підпапці scripts' },
+      summary = 'У ній мають бути підпапки scripts, macros і gestures' },
   },
   commands = {
     { id = 'check', title = 'Перевірити папку зараз' },
   },
 }
 
-local SCRIPTING = 'io.github.aaron_gh.sandfly.screenreader.scripting.'
+local ROOT = 'io.github.aaron_gh.sandfly.screenreader.'
+local SCRIPTING = ROOT .. 'scripting.'
 local CHECK_EVERY = 3000
 -- Файл беруть, лише коли дві перевірки поспіль він однаковий: так не потрапить недописаний.
 local SETTLE = 1000
 -- Стільки приймає SandFly. Більший файл не читаємо: він може зайняти всю пам'ять.
-local MAX_SIZE = { lua = 1024 * 1024, zip = 5 * 1024 * 1024 }
+local MAX_SIZE = { lua = 1024 * 1024, zip = 5 * 1024 * 1024, json = 1024 * 1024 }
 local LOG_KEEP = 200 * 1024
 local MAX_TOLD = 10
 -- У вікні SandFly може бути до 50 пунктів. Решту покаже наступне вікно.
 local MAX_SHOWN = 40
+-- Стільки зауважень до одного файлу показує вікно. Усі є в журналі.
+local MAX_REMARKS = 10
 
--- Що вже оброблено: шлях -> { stamp, id, failed, told }. told: помилки, про які вже сказано.
+-- Що вже оброблено: шлях -> { stamp, id, failed, told }. id мають лише скрипти.
+-- failed: файл не взято або взято не весь. told: помилки, про які вже сказано.
 local done = sf.storage.get('done', {})
 -- Час останнього запису, перенесеного з журналу кожного скрипту: id -> мілісекунди.
 local seen = sf.storage.get('seen', {})
@@ -61,7 +65,7 @@ local by_command = false
 local folder_missing = false
 local last_look = {}
 local busy_since
--- Скільки файлів установлено і скільки не вдалося, відколи скрипт завантажено.
+-- Скільки файлів перенесено і скільки з помилками, відколи скрипт завантажено.
 local installed, failed = 0, 0
 local sandfly
 local log_broken = false
@@ -179,6 +183,9 @@ local function connect()
   local ok, result = pcall(function()
     local service = java.import('com.google.android.marvin.talkback.TalkBackService'):getInstance()
     return {
+      service = service,
+      items = java.import(ROOT .. 'backup.ItemFiles').INSTANCE,
+      macros = java.import(ROOT .. 'macros.Macros'),
       store = java.import(SCRIPTING .. 'ScriptStore'):get(service),
       package = java.import(SCRIPTING .. 'ScriptPackage').Companion,
       question = java.import(SCRIPTING .. 'ScriptInstallQuestion').Companion,
@@ -229,14 +236,11 @@ local function save_done()
   sf.storage.set('done', done)
 end
 
--- Встановлює один файл. Паузи потрібні, бо без перерви SandFly дозволяє працювати 2 секунди.
-local function install(path, kind, size, entry)
-  if size > MAX_SIZE[kind] then
-    error('файл завеликий: .lua може мати до 1 МБ, .zip до 5 МБ', 0)
-  end
-  local package = sandfly.package:read(read_bytes(path))
+-- Встановлює скрипт. Паузи потрібні, бо без перерви SandFly дозволяє працювати 2 секунди.
+local function install_script(file, entry)
+  local package = sandfly.package:read(read_bytes(file.path))
   sf.sleep(10)
-  check_syntax(path, kind, package)
+  check_syntax(file.path, file.kind, package)
   sf.sleep(10)
   local manifest_of = package:getManifest()
   local id = tostring(manifest_of:getId())
@@ -247,78 +251,188 @@ local function install(path, kind, size, entry)
   -- Без пауз до самого кінця: якщо це новий код цього скрипту, після паузи старий уже не працюватиме.
   sandfly.store:install(package, granted, true, nil)
   entry.id = id
-  return id, tostring(manifest_of:getVersion()), sandfly.store:find(id):getEnabled()
-end
-
--- Обробляє файл. Повертає, чи встановлено його і чи замінив скрипт сам себе.
-local function process(path, file, kind)
-  local old = done[path]
-  -- Записуємо до встановлення, щоб невдалий файл не встановлювати без кінця.
-  local entry = { stamp = file.size .. ':' .. file.modified, id = old and old.id, failed = true, told = {} }
-  done[path] = entry
-  save_done()
-  local ok, id, version, enabled = pcall(install, path, kind, file.size, entry)
-  if not ok then
-    note('ПОМИЛКА у ' .. file.name .. ', файл не встановлено: ' .. clean(id))
-    add_problem(file.name, 'не встановлено. ' .. clean(id))
-    return false
-  end
-  entry.failed = nil
   -- Якщо цей скрипт є і в іншому файлі, його журнал тепер належить цьому.
-  for other_path, other in pairs(done) do
-    if other_path ~= path and other.id == id then
+  for path, other in pairs(done) do
+    if path ~= file.path and other.id == id then
       other.id = nil
     end
   end
-  save_done()
-  forget_problems(function(item) return item.file == file.name end)
-  note('Встановлено ' .. file.name .. ', версія ' .. version
-    .. (enabled and '' or '. Скрипт вимкнено в SandFly, тому він не працює'))
-  return true, id == manifest.id
+  return 'версія ' .. tostring(manifest_of:getVersion())
+    .. (sandfly.store:find(id):getEnabled() and '' or '. Скрипт вимкнено в SandFly, тому він не працює')
 end
 
-local function kind_of(file)
+local function whole(value)
+  return math.tointeger(tonumber(tostring(value))) or 0
+end
+
+-- SandFly мовчки відкидає кроки макросу, яких не знає, і не каже про незакриті умови й повтори.
+-- Тому порівнює макроси з файлу з тим, що збереглося.
+local function check_macros(list, remarks)
+  local JSONObject = java.import('org.json.JSONObject')
+  local saved = java.new(JSONObject, sandfly.items:exportMacros(sandfly.service, nil)):getJSONArray('macros')
+  local by_name = {}
+  for i = 0, whole(saved:length()) - 1 do
+    local macro = saved:getJSONObject(i)
+    by_name[macro:getString('name')] = macro
+  end
+  for i = 0, whole(list:length()) - 1 do
+    local macro = list:optJSONObject(i)
+    local name = macro and macro:optString('name'):match('^%s*(.-)%s*$')
+    local kept = by_name[name]
+    if kept then
+      local steps, kept_steps = macro:optJSONArray('steps'), kept:getJSONArray('steps')
+      local lost = (steps and whole(steps:length()) or 0) - whole(kept_steps:length())
+      if lost > 0 then
+        remarks[#remarks + 1] = name .. ': SandFly не зрозуміла кроків: ' .. lost
+      end
+      local parsed = sandfly.macros.INSTANCE:macroFromJson('[' .. kept:toString() .. ']')
+      local problem = sandfly.macros:analyze(parsed:getSteps()):getProblem()
+      if problem then
+        remarks[#remarks + 1] = name .. ', крок ' .. whole(problem:getIndex()) + 1 .. ': '
+          .. tostring(sandfly.service:getString(whole(problem:getMessage())))
+      end
+    end
+  end
+end
+
+-- Переносить макроси або жести. Повертає підсумок і перелік того, що SandFly не взяла.
+local function import_items(file)
+  local text = sf.files.read(file.path) or error('файл зник', 0)
+  -- SandFly теж не зважає на текст перед першою дужкою й після останньої.
+  local inside = text:match('{.*}') or error('у файлі немає JSON', 0)
+  local json = java.new(java.import('org.json.JSONObject'), inside)
+  local allowed = { format = true, version = true, description = true }
+  for _, key in ipairs(file.from.lists) do
+    allowed[key] = true
+  end
+  for _, key in ipairs({ 'macros', 'gestureProfiles', 'keymaps', 'apps', 'settingsProfiles', 'speechDictionary',
+    'symbolDictionary', 'brailleDictionary', 'brailleCharacters', 'voiceCommands' }) do
+    local list = not allowed[key] and json:optJSONArray(key)
+    if list and whole(list:length()) > 0 then
+      error('у цій папці не може бути ' .. key, 0)
+    end
+  end
+  local layout = file.from.folder == 'gestures' and file.name:lower() == 'main.json'
+  if layout and not json:optJSONArray('gestureProfiles') then
+    error('немає gestureProfiles, а main.json змінює основні жести', 0)
+  end
+  sf.sleep(10)
+  local result = sandfly.items:import(sandfly.service, inside, layout)
+  sf.sleep(10)
+  local summary = tostring(sandfly.items:describe(sandfly.service, result))
+  local ok, problems = pcall(function() return result:getProblems() end)
+  if not ok then
+    -- Файл не прочитано, і summary каже чому.
+    error(summary, 0)
+  end
+  local remarks = {}
+  for i = 0, whole(problems:size()) - 1 do
+    remarks[#remarks + 1] = tostring(problems:get(i))
+  end
+  if whole(result:getGestures()) == 0 and whole(result:getCounts():size()) == 0 then
+    error(summary, 0)
+  end
+  local macros = json:optJSONArray('macros')
+  if macros then
+    check_macros(macros, remarks)
+  end
+  return summary:match('^[^\n]*'), remarks
+end
+
+-- Підпапки в тому порядку, у якому їх обробляти: жести можуть запускати макроси, а макроси — скрипти.
+local FOLDERS = {
+  { folder = 'scripts', kinds = { lua = true, zip = true }, apply = install_script },
+  { folder = 'macros', kinds = { json = true }, apply = import_items, lists = { 'macros' } },
+  { folder = 'gestures', kinds = { json = true }, apply = import_items,
+    lists = { 'gestureProfiles', 'apps', 'macros' } },
+}
+
+-- Обробляє файл. Повертає, чи все в ньому вдалося, а якщо ні, то чи взято хоч щось.
+local function process(file)
+  local old = done[file.path]
+  -- Записуємо до встановлення, щоб невдалий файл не встановлювати без кінця.
+  local entry = { stamp = file.size .. ':' .. file.modified, id = old and old.id, failed = true, told = {} }
+  done[file.path] = entry
+  save_done()
+  local ok, summary, remarks = pcall(function()
+    if file.size > MAX_SIZE[file.kind] then
+      error('файл завеликий: .lua і .json можуть мати до 1 МБ, .zip до 5 МБ', 0)
+    end
+    return file.from.apply(file, entry)
+  end)
+  forget_problems(function(item) return item.file == file.label end)
+  if not ok then
+    note('ПОМИЛКА у ' .. file.label .. ', файл не встановлено: ' .. clean(summary))
+    add_problem(file.label, 'не встановлено. ' .. clean(summary))
+    return false
+  end
+  remarks = remarks or {}
+  entry.failed = remarks[1] and true or nil
+  save_done()
+  note('Встановлено ' .. file.label .. ', ' .. summary)
+  for i, remark in ipairs(remarks) do
+    note('НЕ ВСЕ у ' .. file.label .. ': ' .. remark)
+    if i <= MAX_REMARKS then
+      add_problem(file.label, 'взято не все. ' .. remark)
+    end
+  end
+  if #remarks > MAX_REMARKS then
+    add_problem(file.label, 'взято не все. Решта зауважень у журналі: ' .. #remarks - MAX_REMARKS)
+  end
+  return not remarks[1], true
+end
+
+local function kind_of(file, from)
   if file.folder or file.name:sub(1, 1) == '.' then
     return nil
   end
   local kind = file.name:lower():match('%.(%w+)$')
-  return MAX_SIZE[kind] and kind
+  return from.kinds[kind] and kind
 end
 
--- Файли скриптів у папці. nil, якщо папки немає або її не відкрити.
+-- Файли в підпапках. nil, якщо жодної немає або папку не прочитати.
 local function look()
-  local folder = root() .. '/scripts'
-  local ok, list = pcall(sf.files.list, folder)
-  if not ok then
-    local phrase, reason = 'Синхронізація з папкою не може прочитати папку', clean(list)
-    if not reason:find('All files access', 1, true) then
-      trouble(phrase, reason)
-    elseif by_command then
-      sf.storage.set('trouble', phrase)
-    else
-      trouble(phrase, 'Дозвольте SandFly доступ до всіх файлів: вийдіть із налаштувань SandFly і виконайте команду «Перевірити папку зараз»')
+  local files, present, found = {}, {}, {}
+  for _, from in ipairs(FOLDERS) do
+    local folder = root() .. '/' .. from.folder
+    local ok, list = pcall(sf.files.list, folder)
+    if not ok then
+      local phrase, reason = 'Синхронізація з папкою не може прочитати папку', clean(list)
+      if not reason:find('All files access', 1, true) then
+        trouble(phrase, reason)
+      elseif by_command then
+        sf.storage.set('trouble', phrase)
+      else
+        trouble(phrase, 'Дозвольте SandFly доступ до всіх файлів: вийдіть із налаштувань SandFly і виконайте команду «Перевірити папку зараз»')
+      end
+      return nil
     end
-    return nil
-  end
-  folder_missing = not list
-  if not list then
-    return nil, 'Папки ' .. folder .. ' немає'
-  end
-  local files, present = {}, {}
-  for _, file in ipairs(list) do
-    file.kind = kind_of(file)
-    if file.kind then
-      file.path = folder .. '/' .. file.name
-      present[file.path] = true
-      files[#files + 1] = file
+    if list then
+      found[#found + 1] = folder .. '/'
     end
+    for _, file in ipairs(list or {}) do
+      file.kind = kind_of(file, from)
+      if file.kind then
+        file.from = from
+        file.path = folder .. '/' .. file.name
+        file.label = (from.folder == 'scripts' and '' or from.folder .. '/') .. file.name
+        present[file.path] = true
+        files[#files + 1] = file
+      end
+    end
+  end
+  folder_missing = not found[1]
+  if folder_missing then
+    return nil, 'У папці ' .. root() .. ' немає підпапок scripts, macros і gestures'
   end
   -- Видалений файл забуваємо: якщо він повернеться, його треба встановити знову.
   local forgot = false
   for path in pairs(done) do
-    if path:sub(1, #folder + 1) == folder .. '/' and not present[path] then
-      done[path] = nil
-      forgot = true
+    for _, folder in ipairs(found) do
+      if path:sub(1, #folder) == folder and not present[path] then
+        done[path] = nil
+        forgot = true
+      end
     end
   end
   if forgot then
@@ -337,9 +451,9 @@ local function collect_logs()
       local last = seen[entry.id] or 0
       local fresh = {}
       -- Найновіші записи йдуть першими.
-      for i = 0, (math.tointeger(tonumber(tostring(entries:size()))) or 0) - 1 do
+      for i = 0, whole(entries:size()) - 1 do
         local item = entries:get(i)
-        local time = math.tointeger(tonumber(tostring(item:getTimeMillis())))
+        local time = whole(item:getTimeMillis())
         if time <= last then
           break
         end
@@ -378,7 +492,7 @@ local function check()
     return false
   end
   local files, why = look()
-  local now = {}
+  local now, applied, incomplete = {}, 0, {}
   for _, file in ipairs(files or {}) do
     local stamp = file.size .. ':' .. file.modified
     local entry = done[file.path]
@@ -387,28 +501,42 @@ local function check()
       if file.name:find('sync-conflict', 1, true) then
         done[file.path] = { stamp = stamp, told = {} }
         save_done()
-        note('Файл змінено на обох пристроях, копію не встановлено: ' .. file.name)
-        local name = file.name:gsub('%.sync%-conflict[^.]*', '')
-        add_problem(name, 'файл змінено на обох пристроях. Другу версію збережено поруч, її не встановлено')
+        note('Файл змінено на обох пристроях, копію не встановлено: ' .. file.label)
+        add_problem((file.label:gsub('%.sync%-conflict[^.]*', '')),
+          'файл змінено на обох пристроях. Другу версію збережено поруч, її не встановлено')
       else
         sf.sleep(10)
-        local success, replaced_self = process(file.path, file, file.kind)
-        if success then
+        applied = applied + 1
+        local complete, partly = process(file)
+        if complete then
           installed = installed + 1
+        elseif partly then
+          incomplete[#incomplete + 1] = file
         else
           failed = failed + 1
         end
-        if replaced_self then
+        if done[file.path].id == manifest.id and not done[file.path].failed then
           -- Далі працюватиме новий код, він і візьме решту файлів.
-          break
+          return true
         end
       end
+    end
+  end
+  -- Файл міг згадувати макрос чи скрипт, який прийшов разом із ним, але оброблено його пізніше.
+  for _, file in ipairs(incomplete) do
+    if applied > 1 then
+      sf.sleep(10)
+    end
+    if applied > 1 and process(file) then
+      installed = installed + 1
+    else
+      failed = failed + 1
     end
   end
   last_look = now
   collect_logs()
   if files and not files[1] then
-    why = 'Скриптів у папці немає'
+    why = 'Файлів у папці немає'
   end
   return files ~= nil or why ~= nil, why
 end
@@ -464,7 +592,7 @@ local function check_now()
     add_problem(nil, why)
     show_problems()
   elseif installed > installed_before then
-    sf.speak('Встановлено скриптів: ' .. installed - installed_before)
+    sf.speak('Перенесено файлів: ' .. installed - installed_before)
   elseif why then
     sf.speak(why)
   elseif readable and failed == failed_before then

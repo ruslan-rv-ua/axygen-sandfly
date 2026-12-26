@@ -21,10 +21,68 @@ local function object(methods)
   return setmetatable(methods, { __tostring = function() return '__jobject__: 0x1' end })
 end
 
+-- Читає JSON так, як org.json на телефоні: об'єкт і список мають методи Java.
+local function parse_json(text)
+  local at = 1
+  local function fail() error('org.json.JSONException: Unterminated object at character ' .. at, 0) end
+  local value
+  local function skip() at = text:find('[^%s]', at) or #text + 1 end
+  local function string_value()
+    local stop = text:find('"', at + 1, true) or fail()
+    local result = text:sub(at + 1, stop - 1)
+    at = stop + 1
+    return result
+  end
+  function value()
+    skip()
+    local first = text:sub(at, at)
+    if first == '{' or first == '[' then
+      local start, map, list = at, {}, first == '[' and {} or nil
+      at = at + 1
+      skip()
+      while text:sub(at, at) ~= (list and ']' or '}') do
+        if at > #text then fail() end
+        if list then
+          list[#list + 1] = value()
+        else
+          if text:sub(at, at) ~= '"' then fail() end
+          local key = string_value()
+          skip()
+          if text:sub(at, at) ~= ':' then fail() end
+          at = at + 1
+          map[key] = value()
+        end
+        skip()
+        if text:sub(at, at) == ',' then at = at + 1 skip() end
+      end
+      at = at + 1
+      local raw = text:sub(start, at - 1)
+      if list then
+        return object({ list = list, length = function() return #list end,
+          optJSONObject = function(_, i) local item = list[i + 1] return type(item) == 'table' and item.map and item or nil end,
+          getJSONObject = function(_, i) return list[i + 1] end })
+      end
+      return object({ map = map, toString = function() return raw end,
+        optJSONArray = function(_, key) local item = map[key] return type(item) == 'table' and item.list and item or nil end,
+        getJSONArray = function(_, key) return assert(map[key]) end,
+        optString = function(_, key) return tostring(map[key] or '') end,
+        getString = function(_, key) return assert(map[key]) end })
+    elseif first == '"' then
+      return string_value()
+    end
+    local word = text:match('^[%w.+-]+', at) or fail()
+    at = at + #word
+    if word == 'true' or word == 'false' then return word == 'true' end
+    return tonumber(word) or fail()
+  end
+  return value()
+end
+
 -- Телефон: файли, SandFly з її сховищем скриптів і годинник, який рухається лише від пауз.
 local function phone(options)
   local P = { files = {}, scripts = {}, logs = {}, said = {}, storage = {}, now = 1000000, installs = 0,
-    settings = { folder = 'SandFly' }, access = true, folder = true }
+    settings = { folder = 'SandFly' }, access = true, folder = true,
+    macros = {}, profiles = {}, layout = {}, imports = 0 }
   for key, value in pairs(options or {}) do
     P[key] = value
   end
@@ -98,8 +156,79 @@ local function phone(options)
   end
 
   local classes = {
-    TalkBackService = { getInstance = function() return {} end },
+    TalkBackService = { getInstance = function()
+      return { getString = function(_, id) assert(math.type(id) == 'integer') return 'немає кінця умови' end }
+    end },
     ScriptStore = { get = function() return store end },
+    JSONObject = {},
+    -- Макроси зберігає без кроків невідомого виду, як SandFly. Команди знає лише свої та макроси.
+    ItemFiles = { INSTANCE = {
+      exportMacros = function()
+        local list = {}
+        for name, steps in pairs(P.macros) do
+          list[#list + 1] = '{"id":"i","name":"' .. name .. '","steps":[' .. table.concat(steps, ',') .. ']}'
+        end
+        return '{"macros":[' .. table.concat(list, ',') .. ']}'
+      end,
+      import = function(_, _, text, layout)
+        P.imports = P.imports + 1
+        local json = parse_json(text)
+        if json.map.format == 'sandfly-settings' then return object({ summary = 'Це файл налаштувань' }) end
+        local problems, counts, gestures = {}, 0, 0
+        local function known(owner, command)
+          local macro = command:match('^MACRO:(.*)')
+          if command == 'NEXT' or macro and P.macros[macro] then return true end
+          problems[#problems + 1] = owner .. ': невідома команда ' .. command
+        end
+        for _, macro in ipairs((json.map.macros or { list = {} }).list) do
+          local steps = {}
+          P.macros[macro.map.name] = steps
+          for _, step in ipairs(macro.map.steps.list) do
+            if step.map.type == 'command' then known(macro.map.name, step.map.command) end
+            if step.map.type ~= 'невідомий' then steps[#steps + 1] = step:toString() end
+          end
+          counts = counts + 1
+        end
+        for i, profile in ipairs((json.map.gestureProfiles or { list = {} }).list) do
+          local target = {}
+          for key, command in pairs(profile.map.gestures.map) do
+            if known(profile.map.name, command) then target[key] = command end
+          end
+          if layout and i == 1 then
+            for key, command in pairs(target) do P.layout[key] = command gestures = gestures + 1 end
+          elseif layout then
+            problems[#problems + 1] = 'Профілі жестів після першого'
+          else
+            P.profiles[profile.map.name] = target
+            counts = counts + 1
+          end
+        end
+        return object({
+          getProblems = function()
+            return { size = function() return #problems end, get = function(_, i) return problems[i + 1] end }
+          end,
+          getGestures = function() return gestures end,
+          getCounts = function() return { size = function() return counts > 0 and 1 or 0 end } end,
+          summary = (counts + gestures > 0 and 'Імпортовано: ' .. counts + gestures or 'Нічого не імпортовано')
+            .. (problems[1] and '\n\nПропущено:' or ''),
+        })
+      end,
+      describe = function(_, _, result) return result.summary end,
+    } },
+    Macros = {
+      INSTANCE = { macroFromJson = function(_, text)
+        return { getSteps = function() return parse_json(text).list[1].map.steps.list end }
+      end },
+      analyze = function(_, steps)
+        local open
+        for i, step in ipairs(steps) do
+          if step.map.type == 'if' then open = i elseif step.map.type == 'end_if' then open = nil end
+        end
+        return { getProblem = function()
+          return open and { getIndex = function() return open - 1 end, getMessage = function() return 7.0 end } or nil
+        end }
+      end,
+    },
     ScriptInstallQuestion = { Companion = { grantedAfter = function() return {} end } },
     LuaEngine = { Companion = { syntaxError = function(_, source)
       local ok, err = load(source, 'code')
@@ -206,7 +335,7 @@ local function phone(options)
       files = {
         list = function(folder)
           access()
-          if not P.folder then return nil end
+          if not P.folder or P.absent and folder:find(P.absent, 1, true) then return nil end
           local list = {}
           for path, file in pairs(P.files) do
             local name = path:sub(1, #folder + 1) == folder .. '/' and path:sub(#folder + 2)
@@ -235,6 +364,8 @@ local function phone(options)
         new = function(class, a, b)
           if class == classes.File then
             return { toPath = function() return b or a end }
+          elseif class == classes.JSONObject then
+            return parse_json(a)
           elseif class == classes.String then
             return object({ toString = function() return a.text end })
           end
@@ -387,7 +518,7 @@ do -- що пропускати
   P:wait(15000)
   same(P.installs, 0, 'зайвого не встановлено')
   same(P.reads, nil, 'завеликий файл навіть не читали')
-  same(P:window(), 'huge.zip: не встановлено. файл завеликий: .lua може мати до 1 МБ, .zip до 5 МБ|weather.lua: файл змінено на обох пристроях. Другу версію збережено поруч, її не встановлено', 'про великий файл і конфлікт повідомлено')
+  same(P:window(), 'huge.zip: не встановлено. файл завеликий: .lua і .json можуть мати до 1 МБ, .zip до 5 МБ|weather.lua: файл змінено на обох пристроях. Другу версію збережено поруч, її не встановлено', 'про великий файл і конфлікт повідомлено')
 end
 
 do -- архів
@@ -434,16 +565,17 @@ end
 
 do -- той самий скрипт у двох файлах
   local P = phone()
-  P:put(WEATHER, script('a.weather', '1'))
+  -- Порядок pairs випадковий, тому скриптів кілька: інакше помилка могла б не проявитися.
+  for i = 1, 10 do P:put('SandFly/scripts/s' .. i .. '.lua', script('a.s' .. i, '1')) end
   P:wait(5000)
-  P:put('SandFly/scripts/weather (1).lua', script('a.weather', '2'))
+  for i = 1, 10 do P:put('SandFly/scripts/s' .. i .. ' (1).lua', script('a.s' .. i, '2')) end
   P:wait(8000)
   P.now = P.now + 5
-  P:log('a.weather', 'INFO', 'привіт')
+  for i = 1, 10 do P:log('a.s' .. i, 'INFO', 'привіт') end
   P:wait(4000)
   local _, times = log_of(P):gsub('привіт', '')
-  same(times, 1, 'запис перенесено один раз')
-  has(log_of(P), 'weather (1).lua, INFO: привіт', 'названо файл, з якого встановлено')
+  same(times, 10, 'запис перенесено один раз')
+  for i = 1, 10 do has(log_of(P), 's' .. i .. ' (1).lua, INFO: привіт', 'названо файл, з якого встановлено') end
 end
 
 do -- вимкнений скрипт
@@ -482,18 +614,18 @@ do -- немає доступу, папки, дозволу, внутрішні�
   P:wait(9000)
   same(P:window(), '', 'немає папки: сам не каже')
   P:command()
-  same(P:window(), 'Папки SandFly/scripts немає', 'немає папки: вікно на команду')
+  same(P:window(), 'У папці SandFly немає підпапок scripts, macros і gestures', 'немає папки: вікно на команду')
   P.folder = true
   P:command()
-  same(P:speech(), 'Скриптів у папці немає', 'порожня папка')
+  same(P:speech(), 'Файлів у папці немає', 'порожня папка')
   P:put(WEATHER, script('a.weather', '1'))
   P:command()
-  same(P:speech(), 'Встановлено скриптів: 1', 'команда встановлює')
+  same(P:speech(), 'Перенесено файлів: 1', 'команда встановлює')
   P:command()
   same(P:speech(), 'Нового немає', 'нічого нового')
   P:put('Інша/папка/scripts/b.lua', script('a.b', '1'))
   P:set_folder(' Інша/папка/ ')
-  same(P:speech(), 'Встановлено скриптів: 1', 'інша папка')
+  same(P:speech(), 'Перенесено файлів: 1', 'інша папка')
   check(P.files['Інша/папка/phone-log.txt'], 'журнал в іншій папці')
 
   P = phone({ no_java = true })
@@ -502,6 +634,99 @@ do -- немає доступу, папки, дозволу, внутрішні�
   P = phone({ changed_sandfly = true })
   P:wait(9000)
   has(P:window(), 'Синхронізація з папкою не працює з цією версією SandFly', 'SandFly змінилася')
+end
+
+local function macro(name, ...)
+  return '{"format":"sandfly-items","version":1,"macros":[{"name":"' .. name .. '","steps":[' .. table.concat({ ... }, ',') .. ']}]}'
+end
+local function gestures(...)
+  local list = {}
+  for i, command in ipairs({ ... }) do list[i] = '{"name":"П' .. i .. '","gestures":{"up":"' .. command .. '"}}' end
+  return '{"gestureProfiles":[' .. table.concat(list, ',') .. ']}'
+end
+local function run(command) return '{"type":"command","command":"' .. command .. '"}' end
+
+do -- макроси
+  local P = phone()
+  P:put('SandFly/macros/a.json', '```json\n' .. macro('Пошта', run('NEXT')) .. '\n```')
+  P:wait(5000)
+  check(P.macros['Пошта'], 'макрос додано, текст навколо JSON не заважає')
+  same(P:window() .. P:speech(), '', 'про успіх мовчить')
+  has(log_of(P), 'Встановлено macros/a.json, Імпортовано: 1', 'макрос у журналі')
+  P:wait(20000)
+  same(P.imports, 1, 'удруге не переносить')
+  P:put('SandFly/macros/a.json', macro('Пошта', run('NEXT'), '{"type":"невідомий"}', '{"type":"if"}'), 5)
+  P:wait(8000)
+  same(P:window(), 'macros/a.json: взято не все. Пошта: SandFly не зрозуміла кроків: 1|macros/a.json: взято не все. Пошта, крок 2: немає кінця умови', 'відкинутий крок і незакрита умова')
+  P:put('SandFly/macros/a.json', '{"macros":[', 6)
+  P:wait(8000)
+  has(P:window(), 'macros/a.json: не встановлено. ', 'зіпсований JSON')
+  P:put('SandFly/macros/a.json', '{"macros":[{"name":}]}', 7)
+  P:wait(8000)
+  has(P:window(), 'не встановлено. Unterminated object', 'причина від розбирача')
+  P:put('SandFly/macros/a.json', '{"macros":[]}', 8)
+  P:wait(8000)
+  same(P:window(), 'macros/a.json: не встановлено. Нічого не імпортовано', 'порожній файл')
+  P:put('SandFly/macros/a.json', '{"format":"sandfly-settings"}', 9)
+  P:wait(8000)
+  same(P:window(), 'macros/a.json: не встановлено. Це файл налаштувань', 'чужий файл')
+  local before = P.imports
+  P:put('SandFly/macros/a.json', gestures('NEXT'), 10)
+  P:put('SandFly/gestures/k.json', '{"apps":[],"keymaps":[{"name":"К"}]}', 10)
+  P:put('SandFly/macros/b.lua', script('a.b', '1'), 10)
+  P:put('SandFly/scripts/c.json', macro('В', run('NEXT')), 10)
+  P:wait(8000)
+  same(P:window(), 'macros/a.json: не встановлено. у цій папці не може бути gestureProfiles|gestures/k.json: не встановлено. у цій папці не може бути keymaps', 'чужі списки')
+  same(P.imports + P.installs, before, 'нічого зайвого не перенесено')
+end
+
+do -- макроси, які згадують один одного
+  local P = phone()
+  P:put('SandFly/macros/a.json', macro('А', run('MACRO:Б')))
+  P:put('SandFly/macros/b.json', macro('Б', run('NEXT')))
+  P:put('SandFly/gestures/x.json', gestures('MACRO:А'))
+  P:wait(8000)
+  same(P:window(), '', 'порядок файлів не заважає')
+  same(P.profiles['П1'].up, 'MACRO:А', 'профіль жестів додано')
+  same(P.imports, 4, 'удруге взято лише той файл, що був неповний')
+  P:put('SandFly/macros/a.json', macro('А', run('NEMA')), 5)
+  P:wait(8000)
+  same(P:window(), 'macros/a.json: взято не все. А: невідома команда NEMA', 'невідома команда')
+  local before = P.imports
+  P:wait(20000)
+  same(P.imports, before, 'сам не повторює')
+  P:command()
+  check(P.imports > before, 'команда пробує ще раз')
+  P:window()
+  P:put('SandFly/macros/a.json', macro('А', ('x'):rep(0) .. (run('NEMA') .. ','):rep(29) .. run('NEMA')), 6)
+  P:wait(8000)
+  local text = P:window()
+  has(text, 'Решта зауважень у журналі: 20', 'багато зауважень')
+end
+
+do -- жести
+  local P = phone()
+  P.layout.down = 'NEXT'
+  P:put('SandFly/gestures/reading.json', gestures('NEXT'))
+  P:wait(5000)
+  check(P.profiles['П1'] and not P.layout.up, 'звичайний файл додає профіль, основних жестів не чіпає')
+  P:put('SandFly/gestures/Main.json', gestures('NEXT'))
+  P:wait(8000)
+  same(P.layout.up, 'NEXT', 'main.json змінює основні жести')
+  same(P.layout.down, 'NEXT', 'решта жестів лишається')
+  P:put('SandFly/gestures/Main.json', gestures('NEXT', 'NEXT'), 5)
+  P:wait(8000)
+  same(P:window(), 'gestures/Main.json: взято не все. Профілі жестів після першого', 'зайвий профіль у main.json')
+  P:put('SandFly/gestures/Main.json', macro('А', run('NEXT')), 6)
+  P:wait(8000)
+  has(P:window(), 'немає gestureProfiles', 'main.json без жестів')
+end
+
+do -- немає однієї підпапки
+  local P = phone({ absent = 'gestures' })
+  P:put('SandFly/macros/a.json', macro('А', run('NEXT')))
+  P:command()
+  same(P:speech() .. P:window(), 'Перенесено файлів: 1', 'без однієї підпапки решта працює')
 end
 
 do -- завеликий журнал
