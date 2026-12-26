@@ -295,7 +295,7 @@ end
 
 local own_version = manifest_of(own_code).version
 local newer_own = own_code:gsub("version = '[^']+'", "version = '2099.01.01'", 1)
-local START = 'Перевіряю скрипти Axygen|'
+local START = 'Перевіряю скрипти Axygen'
 
 -- Новіша версія, стара версія, чужий скрипт.
 do
@@ -307,13 +307,14 @@ do
   P.github['weather.lua'] = code('axygen.weather', 'Погода', '2026.12.24.1')
   P.github['unlock.lua'] = code('axygen.unlock', 'Розблокування', '2026.12.24.1')
   P:start(true)
-  same(P:speech(), START .. 'Оновлено 1 скрипт: Погода', 'оновлено один')
+  same(P:window(), '# Оновлено 1 скрипт|Погода|Закрити', 'оновлено один')
+  same(P:speech(), START, 'голосом лише про початок')
   same(table.concat(P.installs, ','), 'axygen.weather', 'встановлено лише новіше')
   same(table.concat(P.fetched, ','), 'weather.lua,unlock.lua,update-axygen.lua', 'завантажено лише свої, себе останнім')
   same(P.scripts['axygen.weather'].code, P.github['weather.lua'], 'код той самий, що на GitHub')
-  same(P.windows, 0, 'коротке без вікна')
   P:start(true)
-  same(P:speech(), START .. 'Нових версій немає', 'вдруге нічого')
+  same(P:window(), 'Нових версій немає|Закрити', 'вдруге нічого')
+  same(P.windows, 2, 'на кожну команду одне вікно')
 end
 
 -- Скрипту немає в репозиторії: це не помилка.
@@ -321,7 +322,7 @@ do
   local P = phone()
   P:add(code('axygen.probe', 'Проба', '1'))
   P:start(true)
-  same(P:speech(), START .. 'Нових версій немає', 'невикладений скрипт не заважає')
+  same(P:window(), 'Нових версій немає|Закрити', 'невикладений скрипт не заважає')
   P.github['update-axygen.lua'] = nil
   P:start(true)
   same(P:window(), '# Не оновлено|Оновлювач Axygen — GitHub відповів помилкою 404|Закрити', 'зник репозиторій')
@@ -333,7 +334,7 @@ do
   P:add(code('axygen.weather', 'Погода', '1', "'files', 'java'"), { 'java' }, false)
   P.github['weather.lua'] = code('axygen.weather', 'Погода', '2', "'files', 'java', 'network'")
   P:start(true)
-  same(P:speech(), START .. 'Оновлено 1 скрипт: Погода. Нові дозволи: Погода — Використовувати інтернет', 'названо дозвіл')
+  same(P:window(), '# Оновлено 1 скрипт|Погода|# Нові дозволи|Погода — Використовувати інтернет|Закрити', 'названо дозвіл')
   local script = P.scripts['axygen.weather']
   check(script.granted.network and script.granted.java and not script.granted.files, 'дозволи після оновлення')
   check(not script.enabled, 'вимкнений лишився вимкненим')
@@ -358,7 +359,7 @@ do
     .. '|E — GitHub відповів помилкою 500|F — не вдалося встановити, лишилася стара версія'
     .. '|# Оновлено 1 скрипт|G|Закрити', 'усі причини у вікні')
   same(table.concat(P.installs, ','), 'axygen.g', 'зіпсоване не встановлено')
-  same(P:speech(), 'Перевіряю скрипти Axygen', 'з вікном голос мовчить')
+  same(P:speech(), START, 'з вікном голос мовчить')
   check(#P.log == 6 and P.log[1]:find('a.lua', 1, true) and P.log[1]:find('code', 1, true), 'подробиці в журналі')
   check(P.scripts['axygen.a'].manifest.version == '1', 'стара версія на місці')
   P.no_dialogs = true
@@ -382,12 +383,12 @@ do
   local P = phone({ offline = true })
   P:add(code('axygen.weather', 'Погода', '1'))
   P:start(true)
-  same(P:speech(), START .. 'Не вдалося з\'єднатися з GitHub. Перевірте інтернет', 'немає інтернету')
+  same(P:window(), 'Не вдалося з\'єднатися з GitHub. Перевірте інтернет|Закрити', 'немає інтернету')
   same(#P.fetched, 1, 'без інтернету далі не пробує')
 
   P = phone({ no_network = true })
   P:start(true)
-  same(P:speech(), START .. 'Увімкніть дозвіл використовувати інтернет на сторінці скрипту Оновлювач Axygen',
+  same(P:window(), 'Увімкніть дозвіл використовувати інтернет на сторінці скрипту Оновлювач Axygen|Закрити',
     'вимкнено дозвіл на інтернет')
 
   P = phone({ offline_at = 2 })
@@ -407,11 +408,12 @@ do
   P:add(code('axygen.weather', 'Погода', '1'))
   P.github['weather.lua'] = code('axygen.weather', 'Погода', '2')
   P:start(true)
-  same(P:speech(), START .. 'Оновлено 2 скрипти: Погода, Оновлювач Axygen', 'оновлено й себе')
+  same(P:window(), '# Оновлено 2 скрипти|Погода|Оновлювач Axygen|Закрити', 'оновлено й себе')
   same(next(P.storage), nil, 'після себе нічого не лишено')
   same(P.scripts[OWN].manifest.version, '2099.01.01', 'власна версія нова')
+  local windows = P.windows
   P:start(false)
-  same(P:speech(), '', 'удруге результату не каже')
+  same(P.windows, windows, 'удруге результату не каже')
 
   P = phone()
   P.github['update-axygen.lua'] = newer_own
@@ -428,14 +430,21 @@ do
   same(next(P.storage), nil, 'після невдачі нічого не лишено')
 end
 
+-- Версія 2026.12.26 залишає ще й in_window. Нова однаково відкриває вікно.
+do
+  local P = phone({ storage = { result = { lines = { { text = 'Оновлено 1 скрипт', items = { 'Погода' } } }, in_window = false } } })
+  P:start(false)
+  same(P:window(), '# Оновлено 1 скрипт|Погода|Закрити', 'запис від попередньої версії')
+end
+
 -- Дозвіл java вимкнено; внутрішня частина SandFly зникла.
 do
   local P = phone({ java = false })
   P:start(true)
-  same(P:speech(), 'Увімкніть дозвіл запускати код Java на сторінці скрипту Оновлювач Axygen', 'немає java')
+  same(P:window(), 'Увімкніть дозвіл запускати код Java на сторінці скрипту Оновлювач Axygen|Закрити', 'немає java')
   P = phone({ no_updater = true })
   P:start(true)
-  check(P:speech():find('Не вдалося оновити скрипти. Причина в журналі', 1, true), 'SandFly змінилася')
+  check(P:window():find('Не вдалося оновити скрипти. Причина в журналі', 1, true), 'SandFly змінилася')
   check(P.log[1]:find('ClassNotFound', 1, true), 'причина в журналі')
 end
 
@@ -445,12 +454,13 @@ do
   P:add(code('axygen.weather', 'Погода', '1'))
   P.github['weather.lua'] = code('axygen.weather', 'Погода', '2')
   P:start(true)
-  same(P:speech(), START .. 'Ще перевіряю|Оновлено 1 скрипт: Погода', 'повторна команда')
+  same(P:speech(), START .. '|Ще перевіряю', 'повторна команда')
+  same(P:window(), '# Оновлено 1 скрипт|Погода|Закрити', 'результат після повторної команди')
   same(#P.fetched, 2, 'друга перевірка не почалася')
   P = phone({ slow = 20000 })
   P:add(code('axygen.weather', 'Погода', '1'))
   P:start(true)
-  same(P:speech(), START .. 'Ще перевіряю|Нових версій немає', 'нагадування')
+  same(P:speech(), START .. '|Ще перевіряю', 'нагадування')
 end
 
 check(own_version:match('^%d%d%d%d%.%d%d%.%d%d'), 'версія у вигляді дати')

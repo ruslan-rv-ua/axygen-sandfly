@@ -17,7 +17,7 @@
 local manifest = {
   id = 'axygen.update-axygen',
   name = 'Оновлювач Axygen',
-  version = '2026.12.26',
+  version = '2026.12.26.1',
   author = 'Ruslan Iskov',
   description = 'Однією командою оновлює встановлені скрипти з репозиторію axygen-sandfly. Інших скриптів не чіпає. Згоди не питає, навіть на нові дозволи.',
   homepage = 'https://github.com/ruslan-rv-ua/axygen-sandfly/blob/main/scripts/update-axygen.md',
@@ -39,8 +39,6 @@ local SCRIPTING = 'io.github.aaron_gh.sandfly.screenreader.scripting.'
 
 local TIMEOUT_MS = 15 * 1000
 local REMIND_MS = 30 * 1000
--- Стільки оновлених скриптів можна назвати голосом. Довший список відкривається у вікні.
-local MAX_SPOKEN = 3
 
 local running = false
 local window -- останнє вікно з результатом
@@ -133,8 +131,7 @@ local function prepare(sandfly, script, source)
   }
 end
 
--- Складає відповідь: рядки lines і чи краще показати їх у вікні. У рядку є text і, якщо він
--- стосується певних скриптів, items.
+-- Складає відповідь із рядків: text і, якщо рядок стосується певних скриптів, items.
 local function report(updated, permissions, failed)
   local lines = {}
   -- Спершу те, що потребує уваги.
@@ -153,7 +150,7 @@ local function report(updated, permissions, failed)
   if not lines[1] then
     lines[1] = { text = 'Нових версій немає' }
   end
-  return { lines = lines, in_window = failed[1] ~= nil or #updated > MAX_SPOKEN }
+  return { lines = lines }
 end
 
 -- Оновлює скрипти. Повертає відповідь або nil, якщо відповідь дасть нова версія цього скрипту.
@@ -249,16 +246,14 @@ local function show(lines)
   window = sf.ui.dialog({ title = 'Результат оновлення', items = items })
 end
 
+-- Будь-який результат показує у вікні: фразу легко пропустити. Голосом каже, лише коли вікно не відкрилося.
 local function tell(answer)
-  if answer.in_window then
-    local shown, err = pcall(show, answer.lines)
-    if shown then
-      return
-    end
+  local shown, err = pcall(show, answer.lines)
+  if not shown then
     -- Наприклад, користувач вимкнув дозвіл показувати вікна або саме відкрив налаштування SandFly.
     sf.log.warn('Вікно не відкрилося: ' .. tostring(err))
+    say(answer.lines)
   end
-  say(answer.lines)
 end
 
 local function run()
@@ -285,7 +280,7 @@ end
 
 sf.onCommand('update', function()
   if not java then
-    sf.speak('Увімкніть дозвіл запускати код Java на сторінці скрипту Оновлювач Axygen', { interrupt = true })
+    tell({ lines = { { text = 'Увімкніть дозвіл запускати код Java на сторінці скрипту Оновлювач Axygen' } } })
     return
   end
   sf.speak(running and 'Ще перевіряю' or 'Перевіряю скрипти Axygen', { interrupt = true })
