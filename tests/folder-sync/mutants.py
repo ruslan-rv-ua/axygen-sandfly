@@ -28,6 +28,13 @@ MUTANTS = [
     ('видалений файл', '      done[path] = nil\n      forgot = true\n', ''),
     ('довгий журнал', 'if #old <= LOG_KEEP then', 'if true then'),
     ('службові записи', "if item.level ~= 'DEBUG' then", 'if true then'),
+    ('вид запису', 'getLevel():name()', 'getLevel()'),
+    ('код з архіву', "'UTF-8'):toString()", "'UTF-8')"),
+    ('закрите вікно', '      forget_problems(function(item) return shown[item] end)\n', ''),
+    ('виправлена помилка', '  forget_problems(function(item) return item.file == file.name end)\n', ''),
+    ('друге вікно', 'if window_open or not unseen[1] then', 'if not unseen[1] then'),
+    ('два файли', '      other.id = nil\n', ''),
+    ('доступ на команду', 'elseif by_command then', 'elseif false then'),
     ('перенесені записи', '        seen[entry.id] = fresh[1].time\n', ''),
 ]
 

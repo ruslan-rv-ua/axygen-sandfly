@@ -17,7 +17,7 @@
 local manifest = {
   id = 'axygen.folder-sync',
   name = 'Синхронізація з папкою',
-  version = '2026.12.26',
+  version = '2026.12.26.1',
   author = 'Ruslan Iskov',
   description = 'Стежить за папкою на телефоні й відразу встановлює скрипти, які в ній з\'явилися або змінилися. Згоди не питає. Для тих, хто пише скрипти.',
   homepage = 'https://github.com/ruslan-rv-ua/axygen-sandfly/blob/main/scripts/folder-sync.md',
@@ -25,8 +25,9 @@ local manifest = {
   testedApiVersion = 10,
   -- files: читати папку й писати в неї журнал.
   -- java: встановлювати скрипти й читати їхні журнали. У sf цього немає.
-  -- speech: казати про помилки.
-  permissions = { 'files', 'java', 'speech' },
+  -- speech: відповідати на команду.
+  -- dialogs: показувати помилки у вікні.
+  permissions = { 'files', 'java', 'speech', 'dialogs' },
   settings = {
     { key = 'folder', type = 'text', title = 'Папка на телефоні', default = 'SandFly',
       summary = 'Скрипти мають лежати в її підпапці scripts' },
@@ -44,11 +45,20 @@ local SETTLE = 1000
 local MAX_SIZE = { lua = 1024 * 1024, zip = 5 * 1024 * 1024 }
 local LOG_KEEP = 200 * 1024
 local MAX_TOLD = 10
+-- У вікні SandFly може бути до 50 пунктів. Решту покаже наступне вікно.
+local MAX_SHOWN = 40
 
 -- Що вже оброблено: шлях -> { stamp, id, failed, told }. told: помилки, про які вже сказано.
 local done = sf.storage.get('done', {})
 -- Час останнього запису, перенесеного з журналу кожного скрипту: id -> мілісекунди.
 local seen = sf.storage.get('seen', {})
+-- Помилки, яких людина ще не закрила у вікні: { file, text }. Лишаються й після вимкнення екрана.
+local unseen = sf.storage.get('unseen', {})
+local window_open = false
+local no_window_told = false
+-- Команда: доступ до файлів SandFly тоді просить сама, друге вікно не потрібне.
+local by_command = false
+local folder_missing = false
 local last_look = {}
 local busy_since
 -- Скільки файлів установлено і скільки не вдалося, відколи скрипт завантажено.
@@ -57,7 +67,8 @@ local sandfly
 local log_broken = false
 
 local function clean(err)
-  return (tostring(err):gsub('^[%w_.$]+Exception: ', ''))
+  local text = tostring(err):gsub('^[%w_.$]+Exception: ', ''):gsub('%[string "code"%]:(%d+):', 'рядок %1:')
+  return text
 end
 
 local function root()
@@ -93,12 +104,66 @@ local function note(text)
   write_log(line(text))
 end
 
--- Про ту саму біду, наприклад закритий доступ до файлів, каже один раз, доки вона не мине.
+local function add_problem(file, text)
+  text = file and file .. ': ' .. text or text
+  for _, item in ipairs(unseen) do
+    if item.text == text then
+      return
+    end
+  end
+  unseen[#unseen + 1] = { file = file, text = text }
+  sf.storage.set('unseen', unseen)
+end
+
+-- Прибирає помилки, для яких matches(item) дає true.
+local function forget_problems(matches)
+  local left = {}
+  for _, item in ipairs(unseen) do
+    if not matches(item) then
+      left[#left + 1] = item
+    end
+  end
+  if #left < #unseen then
+    unseen = left
+    sf.storage.set('unseen', unseen)
+  end
+end
+
+-- Показує помилки у вікні, кожну окремим рядком. Помилка лишається в списку, доки вікно не закриють:
+-- якщо раніше вимкнеться екран, вікно відкриється знову.
+local function show_problems()
+  if window_open or not unseen[1] then
+    return
+  end
+  local shown, items = {}, {}
+  for i = 1, math.min(#unseen, MAX_SHOWN) do
+    shown[unseen[i]] = true
+    items[i] = { type = 'label', label = unseen[i].text }
+  end
+  items[#items + 1] = { type = 'button', label = 'OK', close = true }
+  local ok, form = pcall(sf.ui.dialog, { title = 'Помилка', items = items })
+  if ok then
+    window_open = true
+    sf.run(function()
+      form:wait()
+      window_open = false
+      forget_problems(function(item) return shown[item] end)
+      show_problems()
+    end)
+  elseif not tostring(form):find('own screens', 1, true) and not no_window_told then
+    -- На екранах самої SandFly вікон не буває: наступна перевірка спробує ще раз. Інше треба сказати.
+    no_window_told = true
+    sf.log.error('Не вдалося показати вікно: ' .. clean(form))
+    sf.speak('Синхронізація з папкою має помилки, але не може показати вікно. Причина в журналі скрипту')
+  end
+end
+
+-- Про ту саму біду, наприклад закритий доступ до файлів, повідомляє один раз, доки вона не мине.
 local function trouble(phrase, reason)
   if sf.storage.get('trouble') ~= phrase then
     sf.storage.set('trouble', phrase)
     sf.log.error(phrase .. '. ' .. reason)
-    sf.speak(phrase)
+    add_problem(nil, phrase .. '. ' .. reason)
   end
 end
 
@@ -149,8 +214,8 @@ local function check_syntax(path, kind, package)
   local name = files:firstKey()
   while name do
     if tostring(name):lower():match('%.lua$') then
-      local source = java.new(java.import('java.lang.String'), files:get(name), 'UTF-8')
-      local problem = sandfly.engine:syntaxError(tostring(source))
+      local source = java.new(java.import('java.lang.String'), files:get(name), 'UTF-8'):toString()
+      local problem = sandfly.engine:syntaxError(source)
       if problem then
         error(tostring(name) .. ': ' .. tostring(problem), 0)
       end
@@ -185,7 +250,7 @@ local function install(path, kind, size, entry)
   return id, tostring(manifest_of:getVersion()), sandfly.store:find(id):getEnabled()
 end
 
--- Обробляє файл. Повертає фразу про помилку, якщо вона є, і чи замінив скрипт сам себе.
+-- Обробляє файл. Повертає, чи встановлено його і чи замінив скрипт сам себе.
 local function process(path, file, kind)
   local old = done[path]
   -- Записуємо до встановлення, щоб невдалий файл не встановлювати без кінця.
@@ -195,13 +260,21 @@ local function process(path, file, kind)
   local ok, id, version, enabled = pcall(install, path, kind, file.size, entry)
   if not ok then
     note('ПОМИЛКА у ' .. file.name .. ', файл не встановлено: ' .. clean(id))
-    return 'Помилка у ' .. file.name
+    add_problem(file.name, 'не встановлено. ' .. clean(id))
+    return false
   end
   entry.failed = nil
+  -- Якщо цей скрипт є і в іншому файлі, його журнал тепер належить цьому.
+  for other_path, other in pairs(done) do
+    if other_path ~= path and other.id == id then
+      other.id = nil
+    end
+  end
   save_done()
+  forget_problems(function(item) return item.file == file.name end)
   note('Встановлено ' .. file.name .. ', версія ' .. version
     .. (enabled and '' or '. Скрипт вимкнено в SandFly, тому він не працює'))
-  return nil, id == manifest.id
+  return true, id == manifest.id
 end
 
 local function kind_of(file)
@@ -217,9 +290,17 @@ local function look()
   local folder = root() .. '/scripts'
   local ok, list = pcall(sf.files.list, folder)
   if not ok then
-    trouble('Синхронізація з папкою не може прочитати папку', clean(list))
+    local phrase, reason = 'Синхронізація з папкою не може прочитати папку', clean(list)
+    if not reason:find('All files access', 1, true) then
+      trouble(phrase, reason)
+    elseif by_command then
+      sf.storage.set('trouble', phrase)
+    else
+      trouble(phrase, 'Дозвольте SandFly доступ до всіх файлів: вийдіть із налаштувань SandFly і виконайте команду «Перевірити папку зараз»')
+    end
     return nil
   end
+  folder_missing = not list
   if not list then
     return nil, 'Папки ' .. folder .. ' немає'
   end
@@ -246,8 +327,8 @@ local function look()
   return files
 end
 
--- Переносить нові записи з журналів установлених скриптів. Повертає фрази про нові помилки.
-local function collect_logs(problems)
+-- Переносить нові записи з журналів установлених скриптів і помічає в них помилки.
+local function collect_logs()
   local lines, changed = {}, false
   for path, entry in pairs(done) do
     if entry.id and entry.id ~= manifest.id then
@@ -262,7 +343,7 @@ local function collect_logs(problems)
         if time <= last then
           break
         end
-        fresh[#fresh + 1] = { time = time, level = tostring(item:getLevel()), text = tostring(item:getMessage()) }
+        fresh[#fresh + 1] = { time = time, level = tostring(item:getLevel():name()), text = tostring(item:getMessage()) }
       end
       if fresh[1] then
         seen[entry.id] = fresh[1].time
@@ -277,7 +358,7 @@ local function collect_logs(problems)
         if item.level == 'ERROR' and not entry.told[key] and entry.count ~= MAX_TOLD then
           entry.told[key] = true
           entry.count = (entry.count or 0) + 1
-          problems[#problems + 1] = 'Помилка у ' .. name
+          add_problem(name, 'помилка під час роботи. ' .. clean(key))
         end
       end
     end
@@ -291,30 +372,13 @@ local function collect_logs(problems)
   end
 end
 
-local function speak_problems(problems)
-  local unique, known = {}, {}
-  for _, text in ipairs(problems) do
-    if not known[text] then
-      known[text] = true
-      unique[#unique + 1] = text
-    end
-  end
-  if #unique > 2 then
-    sf.speak('Синхронізація з папкою. Файлів із помилками: ' .. #unique)
-  else
-    for _, text in ipairs(unique) do
-      sf.speak(text)
-    end
-  end
-end
-
 -- Одна перевірка. Повертає, чи вдалося прочитати папку, і пояснення, якщо файлів немає.
 local function check()
   if not connect() then
     return false
   end
   local files, why = look()
-  local problems, now = {}, {}
+  local now = {}
   for _, file in ipairs(files or {}) do
     local stamp = file.size .. ':' .. file.modified
     local entry = done[file.path]
@@ -324,15 +388,15 @@ local function check()
         done[file.path] = { stamp = stamp, told = {} }
         save_done()
         note('Файл змінено на обох пристроях, копію не встановлено: ' .. file.name)
-        problems[#problems + 1] = 'Дві різні версії файлу ' .. file.name:gsub('%.sync%-conflict[^.]*', '')
+        local name = file.name:gsub('%.sync%-conflict[^.]*', '')
+        add_problem(name, 'файл змінено на обох пристроях. Другу версію збережено поруч, її не встановлено')
       else
         sf.sleep(10)
-        local problem, replaced_self = process(file.path, file, file.kind)
-        problems[#problems + 1] = problem
-        if problem then
-          failed = failed + 1
-        else
+        local success, replaced_self = process(file.path, file, file.kind)
+        if success then
           installed = installed + 1
+        else
+          failed = failed + 1
         end
         if replaced_self then
           -- Далі працюватиме новий код, він і візьме решту файлів.
@@ -342,28 +406,36 @@ local function check()
     end
   end
   last_look = now
-  collect_logs(problems)
-  speak_problems(problems)
+  collect_logs()
   if files and not files[1] then
     why = 'Скриптів у папці немає'
   end
   return files ~= nil or why ~= nil, why
 end
 
--- Не дає двом перевіркам іти водночас. Якщо SandFly зупинила перевірку, за хвилину почнеться нова.
+-- Якщо SandFly зупинила перевірку посередині, за хвилину вважаємо її закінченою.
+local function busy()
+  return busy_since and sf.clock() - busy_since < 60000
+end
+
+-- Не дає двом перевіркам іти водночас.
 local function guarded()
-  if busy_since and sf.clock() - busy_since < 60000 then
-    return false, 'Перевірка вже триває'
+  if busy() then
+    return false
   end
   busy_since = sf.clock()
   local ok, readable, why = pcall(check)
   busy_since = nil
   if not ok then
     trouble('Помилка синхронізації з папкою', clean(readable))
+  end
+  show_problems()
+  if not ok then
     return false
   end
   if readable and sf.storage.get('trouble') then
     sf.storage.remove('trouble')
+    forget_problems(function(item) return not item.file end)
   end
   return readable, why
 end
@@ -371,10 +443,13 @@ end
 local function check_twice()
   guarded()
   sf.sleep(SETTLE)
+  while busy() do
+    sf.sleep(50)
+  end
   return guarded()
 end
 
--- Перевірка на прохання людини: пробує ще раз і невдалі файли, а про результат каже завжди.
+-- Перевірка на прохання людини: пробує ще раз і невдалі файли. Помилки показує вікно, решту каже голосом.
 local function check_now()
   sf.storage.remove('trouble')
   for _, entry in pairs(done) do
@@ -383,8 +458,12 @@ local function check_now()
     end
   end
   local installed_before, failed_before = installed, failed
+  folder_missing = false
   local readable, why = check_twice()
-  if installed > installed_before then
+  if folder_missing then
+    add_problem(nil, why)
+    show_problems()
+  elseif installed > installed_before then
     sf.speak('Встановлено скриптів: ' .. installed - installed_before)
   elseif why then
     sf.speak(why)
@@ -393,7 +472,11 @@ local function check_now()
   end
 end
 
-sf.onCommand('check', check_now)
+sf.onCommand('check', function()
+  by_command = true
+  check_now()
+  by_command = false
+end)
 sf.onSettingChange(check_now)
 sf.run(check_twice)
 sf.setInterval(guarded, CHECK_EVERY)

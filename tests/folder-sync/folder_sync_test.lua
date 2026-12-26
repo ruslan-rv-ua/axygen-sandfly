@@ -16,6 +16,11 @@ local function same(got, want, what)
   check(got == want, what .. '\n  є:     ' .. tostring(got) .. '\n  треба: ' .. tostring(want))
 end
 
+-- Об'єкт Java. Як і на телефоні, tostring дає не його текст, а адресу.
+local function object(methods)
+  return setmetatable(methods, { __tostring = function() return '__jobject__: 0x1' end })
+end
+
 -- Телефон: файли, SandFly з її сховищем скриптів і годинник, який рухається лише від пауз.
 local function phone(options)
   local P = { files = {}, scripts = {}, logs = {}, said = {}, storage = {}, now = 1000000, installs = 0,
@@ -37,6 +42,21 @@ local function phone(options)
     local text = table.concat(self.said, '|')
     self.said = {}
     return text
+  end
+
+  -- Текст відкритого вікна, рядки через «|». Далі людина його закриває.
+  function P:window()
+    local window = self.shown
+    if not window then return '' end
+    local lines = {}
+    for _, item in ipairs(window.items) do
+      if item.type == 'label' then lines[#lines + 1] = item.label end
+    end
+    assert(#window.items <= 50 and window.items[#window.items].close)
+    self.shown = nil
+    window.closed = true
+    self:wait(20)
+    return table.concat(lines, '|')
   end
 
   -- Копія через «JSON», як робить справжнє сховище.
@@ -82,7 +102,7 @@ local function phone(options)
     ScriptStore = { get = function() return store end },
     ScriptInstallQuestion = { Companion = { grantedAfter = function() return {} end } },
     LuaEngine = { Companion = { syntaxError = function(_, source)
-      local ok, err = load(source)
+      local ok, err = load(source, 'code')
       return not ok and err or nil
     end } },
     ScriptLog = { INSTANCE = { entries = function(_, id)
@@ -93,7 +113,7 @@ local function phone(options)
           local item = list[i + 1]
           return {
             getTimeMillis = function() return item.time end,
-            getLevel = function() return item.level end,
+            getLevel = function() return object({ name = function() return item.level end }) end,
             getMessage = function() return item.text end,
           }
         end,
@@ -133,7 +153,7 @@ local function phone(options)
   function P:start()
     local tasks, commands, hooks = {}, {}, {}
     local time = 0
-    self.tasks = tasks
+    self.shown = nil
     local function spawn(fn, at)
       tasks[#tasks + 1] = { co = coroutine.create(fn), at = at or time }
     end
@@ -152,7 +172,16 @@ local function phone(options)
       clock = function() return time end,
       sleep = function(ms) coroutine.yield(ms) end,
       speak = function(text) P.said[#P.said + 1] = text end,
-      run = spawn,
+      run = function(fn) spawn(fn) end,
+      ui = { dialog = function(form)
+        if P.own_screen then error("Scripts can't use dialogs on SandFly's own screens", 0) end
+        if P.no_dialogs then error('This needs the dialogs permission', 0) end
+        assert(not P.shown, 'друге вікно поверх першого')
+        P.shown = form
+        P.windows = (P.windows or 0) + 1
+        function form:wait() while not form.closed do coroutine.yield(10) end end
+        return form
+      end },
       setInterval = function(fn, ms)
         local function tick()
           while true do
@@ -207,7 +236,7 @@ local function phone(options)
           if class == classes.File then
             return { toPath = function() return b or a end }
           elseif class == classes.String then
-            return a
+            return object({ toString = function() return a.text end })
           end
           local names = {}
           for name in pairs(a) do names[#names + 1] = name end
@@ -217,7 +246,7 @@ local function phone(options)
             higherKey = function(_, name)
               for i, item in ipairs(names) do if item == name then return names[i + 1] end end
             end,
-            get = function(_, name) return a[name] end,
+            get = function(_, name) return object({ text = a[name] }) end,
           }
         end,
       }
@@ -299,22 +328,50 @@ do -- помилки
   P:put(WEATHER, script('a.weather', '2', 'local x = (1'), 5)
   P:wait(8000)
   same(P.scripts['a.weather'].version, '1', 'помилка в коді не замінює робочого')
-  same(P:speech(), 'Помилка у weather.lua', 'помилку сказано один раз')
+  same(P:speech(), '', 'про помилку не говорить, а показує вікно')
+  P:start() P:wait(3000)
+  check(P.shown, 'екран вимкнули, не закривши вікна: воно є знову')
+  has(P:window(), "weather.lua: не встановлено. рядок 2: ", 'вікно з файлом і причиною')
   has(log_of(P), 'ПОМИЛКА у weather.lua', 'помилка в журналі')
   P:wait(20000)
-  same(P:speech(), '', 'повторно не каже')
+  same(P:window(), '', 'закрите вікно не повертається')
+  P:start() P:wait(9000)
+  same(P:window(), '', 'і після ввімкнення екрана теж')
   P:command()
-  same(P:speech(), 'Помилка у weather.lua', 'команда пробує ще раз, але лише раз')
+  has(P:window(), 'weather.lua: не встановлено', 'команда пробує ще раз')
+  same(P:speech(), '', 'команда з помилкою не говорить')
+  same(P.windows, 3, 'вікон рівно стільки')
   P:put(WEATHER, "local manifest = { name = 'Без id' }", 6)
   P:wait(8000)
-  same(P:speech(), 'Помилка у weather.lua', 'поганий маніфест')
+  same(P:window(), 'weather.lua: не встановлено. The manifest needs id', 'поганий маніфест')
+  P:put(WEATHER, 'local manifest', 8)
+  P.own_screen = true
+  P:wait(8000)
+  check(not P.shown and #P.said == 0, 'на екранах SandFly вікна немає')
+  P.own_screen = false
+  P:wait(3000)
+  check(P.shown, 'після виходу з них вікно відкрилося')
+  P:window()
+  P:put(WEATHER, 'local manifest = 1', 9)
+  P.own_screen = true
+  P:wait(8000)
   has(log_of(P), 'не встановлено: The manifest needs id', 'причина без назви класу')
   P:put(WEATHER, script('a.weather', '3'), 7)
   P:wait(8000)
   same(P.scripts['a.weather'].version, '3', 'виправлений файл установлено')
-  for i = 1, 3 do P:put('SandFly/scripts/bad' .. i .. '.lua', 'x', 1) end
+  P.own_screen = false
+  P:wait(4000)
+  same(P:window(), '', 'виправлену помилку вже не показує')
+  for i = 1, 60 do P:put('SandFly/scripts/bad' .. i .. '.lua', 'x', 1) end
   P:wait(8000)
-  same(P:speech(), 'Синхронізація з папкою. Файлів із помилками: 3', 'багато помилок разом')
+  local _, first = P:window():gsub('не встановлено', '')
+  local _, second = P:window():gsub('не встановлено', '')
+  same(first .. '+' .. second, '40+20', 'багато помилок: кілька вікон по черзі')
+
+  P = phone({ no_dialogs = true })
+  P:put(WEATHER, 'x')
+  P:wait(20000)
+  same(P:speech(), 'Синхронізація з папкою має помилки, але не може показати вікно. Причина в журналі скрипту', 'без дозволу на вікна каже один раз')
 end
 
 do -- що пропускати
@@ -330,7 +387,7 @@ do -- що пропускати
   P:wait(15000)
   same(P.installs, 0, 'зайвого не встановлено')
   same(P.reads, nil, 'завеликий файл навіть не читали')
-  same(P:speech(), 'Помилка у huge.zip|Дві різні версії файлу weather.lua', 'про великий файл і конфлікт сказано')
+  same(P:window(), 'huge.zip: не встановлено. файл завеликий: .lua може мати до 1 МБ, .zip до 5 МБ|weather.lua: файл змінено на обох пристроях. Другу версію збережено поруч, її не встановлено', 'про великий файл і конфлікт повідомлено')
 end
 
 do -- архів
@@ -351,13 +408,13 @@ do -- журнали й помилки під час роботи
   P.now = P.now + 5
   P:put(WEATHER, script('a.weather', '1'))
   P:wait(5000)
-  same(P:speech(), '', 'помилка, що була до файлу, не рахується')
+  same(P:window(), '', 'помилка, що була до файлу, не рахується')
   P.now = P.now + 5
   P:log('a.weather', 'DEBUG', 'Loaded')
   P:log('a.weather', 'INFO', 'привіт')
   P:log('a.weather', 'ERROR', 'timer: впало\nдеталі')
   P:wait(4000)
-  same(P:speech(), 'Помилка у weather.lua', 'помилку роботи сказано')
+  same(P:window(), 'weather.lua: помилка під час роботи. timer: впало', 'помилку роботи показано')
   has(log_of(P), 'weather.lua, INFO: привіт', 'запис скрипту перенесено')
   has(log_of(P), 'ERROR: timer: впало\nдеталі', 'помилку перенесено повністю')
   check(not log_of(P):find('Loaded', 1, true), 'службових записів немає')
@@ -365,13 +422,28 @@ do -- журнали й помилки під час роботи
   P.now = P.now + 5
   P:log('a.weather', 'ERROR', 'timer: впало\nінші деталі')
   P:wait(4000)
-  same(P:speech(), '', 'про ту саму помилку не повторює')
+  same(P:window(), '', 'про ту саму помилку не повторює')
   local _, times = log_of(P):gsub('привіт', '')
   same(times, 1, 'запис перенесено один раз')
   P:start() P:wait(5000)
-  same(P:speech(), '', 'після ввімкнення екрана старого не повторює')
-  for i = 1, 30 do P.now = P.now + 1 P:log('a.weather', 'ERROR', 'помилка ' .. i) P:wait(3000) end
-  check(#P.said <= 10, 'різні помилки не говорять без кінця')
+  same(P:window(), '', 'після ввімкнення екрана старого не повторює')
+  local before = P.windows
+  for i = 1, 30 do P.now = P.now + 1 P:log('a.weather', 'ERROR', 'помилка ' .. i) P:wait(3000) P:window() end
+  check(P.windows - before <= 10, 'вікна не відкриваються без кінця')
+end
+
+do -- той самий скрипт у двох файлах
+  local P = phone()
+  P:put(WEATHER, script('a.weather', '1'))
+  P:wait(5000)
+  P:put('SandFly/scripts/weather (1).lua', script('a.weather', '2'))
+  P:wait(8000)
+  P.now = P.now + 5
+  P:log('a.weather', 'INFO', 'привіт')
+  P:wait(4000)
+  local _, times = log_of(P):gsub('привіт', '')
+  same(times, 1, 'запис перенесено один раз')
+  has(log_of(P), 'weather (1).lua, INFO: привіт', 'названо файл, з якого встановлено')
 end
 
 do -- вимкнений скрипт
@@ -397,9 +469,10 @@ end
 do -- немає доступу, папки, дозволу, внутрішніх частин
   local P = phone({ access = false })
   P:wait(20000) P:start() P:wait(9000)
-  same(P:speech(), 'Синхронізація з папкою не може прочитати папку', 'немає доступу: один раз')
-  P:command()
-  same(P:speech(), 'Синхронізація з папкою не може прочитати папку', 'на команду відповідає знову')
+  has(P:window(), 'не може прочитати папку. Дозвольте SandFly доступ', 'немає доступу: вікно')
+  same(P.windows, 2, 'одне вікно, яке повернулося після ввімкнення екрана')
+  P:command() P:wait(9000)
+  same(P:window(), '', 'на команду доступ просить сама SandFly')
   P.access = true
   P:put(WEATHER, script('a.weather', '1'))
   P:wait(8000)
@@ -407,9 +480,9 @@ do -- немає доступу, папки, дозволу, внутрішні�
 
   P = phone({ folder = false })
   P:wait(9000)
-  same(P:speech(), '', 'немає папки: сам не каже')
+  same(P:window(), '', 'немає папки: сам не каже')
   P:command()
-  same(P:speech(), 'Папки SandFly/scripts немає', 'немає папки: каже на команду')
+  same(P:window(), 'Папки SandFly/scripts немає', 'немає папки: вікно на команду')
   P.folder = true
   P:command()
   same(P:speech(), 'Скриптів у папці немає', 'порожня папка')
@@ -425,10 +498,10 @@ do -- немає доступу, папки, дозволу, внутрішні�
 
   P = phone({ no_java = true })
   P:wait(9000)
-  same(P:speech(), 'Синхронізація з папкою не працює: вимкнено дозвіл на код Java', 'немає java')
+  same(P:window(), 'Синхронізація з папкою не працює: вимкнено дозвіл на код Java. Увімкніть його на сторінці скрипту', 'немає java')
   P = phone({ changed_sandfly = true })
   P:wait(9000)
-  same(P:speech(), 'Синхронізація з папкою не працює з цією версією SandFly', 'SandFly змінилася')
+  has(P:window(), 'Синхронізація з папкою не працює з цією версією SandFly', 'SandFly змінилася')
 end
 
 do -- завеликий журнал
