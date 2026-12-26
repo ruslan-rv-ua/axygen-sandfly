@@ -1,4 +1,4 @@
--- Погода: каже поточну погоду у вибраному місті.
+-- Погода: показує у вікні або промовляє поточну погоду у вибраному місті.
 -- Copyright (C) 2026 Ruslan Iskov
 --
 -- This program is free software: you can redistribute it and/or modify
@@ -17,16 +17,16 @@
 local manifest = {
   id = 'axygen.weather',
   name = 'Погода',
-  version = '2026.12.26',
+  version = '2026.12.26.1',
   author = 'Ruslan Iskov',
-  description = 'Каже поточну погоду у вибраному місті. Дані OpenWeatherMap; потрібен власний ключ доступу.',
+  description = 'Показує у вікні або промовляє поточну погоду у вибраному місті. Дані OpenWeatherMap; потрібен власний ключ доступу.',
   homepage = 'https://github.com/ruslan-rv-ua/axygen-sandfly/blob/main/scripts/weather.md',
   minApiVersion = 6,
   testedApiVersion = 8,
   -- Скрипт завантажується лише на час виконання команди.
   onDemand = true,
-  -- network: sf.fetch. speech: sf.speak.
-  permissions = { 'network', 'speech' },
+  -- network: sf.fetch. speech: sf.speak. dialogs: вікно з погодою.
+  permissions = { 'network', 'speech', 'dialogs' },
   settings = {
     {
       key = 'city',
@@ -41,6 +41,16 @@ local manifest = {
       type = 'text',
       title = 'Ключ OpenWeatherMap',
       summary = 'Ключ доступу (API key) з облікового запису на openweathermap.org.',
+    },
+    {
+      key = 'output',
+      type = 'list',
+      title = 'Як повідомляти погоду',
+      options = {
+        { value = 'window', label = 'Показувати у вікні' },
+        { value = 'speech', label = 'Промовляти' },
+      },
+      default = 'window',
     },
   },
   commands = {
@@ -76,6 +86,28 @@ end
 
 local function degrees(number)
   return count(round(number), 'градус', 'градуси', 'градусів')
+end
+
+local function speak_all(city, lines)
+  sf.speak(city)
+  for _, line in ipairs(lines) do
+    sf.speak(line)
+  end
+end
+
+-- Показує вікно, де кожен рядок є окремим елементом: між ними переходять свайпом.
+local function show(city, lines)
+  local items = {}
+  for index, line in ipairs(lines) do
+    items[index] = { type = 'label', label = line }
+  end
+  items[#items + 1] = { type = 'button', label = 'Закрити', close = true }
+  local ok, err = pcall(sf.ui.dialog, { title = city, items = items })
+  if not ok then
+    -- Наприклад, користувач вимкнув скрипту дозвіл показувати вікна.
+    sf.log.warn('Вікно не відкрилося: ' .. tostring(err))
+    speak_all(city, lines)
+  end
 end
 
 local function say_weather()
@@ -117,27 +149,32 @@ local function say_weather()
   local decoded, data = pcall(function()
     return response:json()
   end)
-  if not decoded or type(data) ~= 'table' or type(data.main) ~= 'table' then
+  if not decoded or type(data) ~= 'table' or type(data.main) ~= 'table' or not data.main.temp then
     sf.speak('Незрозуміла відповідь сервера погоди')
     return
   end
 
-  sf.speak((city:gsub('%s*,.*$', '')))
+  local lines = {}
   local now = data.weather and data.weather[1]
   if now and now.description then
-    sf.speak('Зараз ' .. now.description)
+    lines[#lines + 1] = 'Зараз ' .. now.description
   end
-  if data.main.temp then
-    sf.speak(degrees(data.main.temp))
-  end
+  lines[#lines + 1] = degrees(data.main.temp)
   if data.main.feels_like then
-    sf.speak('Відчувається як ' .. degrees(data.main.feels_like))
+    lines[#lines + 1] = 'Відчувається як ' .. degrees(data.main.feels_like)
   end
   if data.main.humidity then
-    sf.speak('Вологість: ' .. round(data.main.humidity) .. '%')
+    lines[#lines + 1] = 'Вологість: ' .. round(data.main.humidity) .. '%'
   end
   if data.wind and data.wind.speed then
-    sf.speak('Вітер: ' .. count(round(data.wind.speed), 'метр', 'метри', 'метрів') .. ' на секунду')
+    lines[#lines + 1] = 'Вітер: ' .. count(round(data.wind.speed), 'метр', 'метри', 'метрів') .. ' на секунду'
+  end
+
+  local name = city:gsub('%s*,.*$', '')
+  if sf.settings.get('output') == 'speech' then
+    speak_all(name, lines)
+  else
+    show(name, lines)
   end
 end
 
