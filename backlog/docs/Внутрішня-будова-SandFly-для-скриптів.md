@@ -2,7 +2,7 @@
 id: doc-1
 title: Внутрішня будова SandFly для скриптів
 created_date: '2026-12-26T03:30:13Z'
-updated_date: '2026-12-26T03:58:32Z'
+updated_date: '2026-12-26T04:06:28Z'
 ---
 Що з'ясовано про внутрішню будову SandFly під час роботи над скриптами. Цього немає в офіційному довіднику, тому після оновлення SandFly воно може змінитися. Спершу шукайте потрібне в довіднику API, а сюди заглядайте, коли там відповіді немає.
 
@@ -131,8 +131,9 @@ https://github.com/aaron-gh/SandFly/blob/master/docs/reference/item-files.md
 
 ## Встановлення скриптів зі скрипту
 
-На телефоні (Android 12, API 10) працюють: `LuaEngine.syntaxError`, `ItemFiles:import` для макросу, `exportMacros`, `exportGestureLayout` і `ItemFileReference.build`. Встановлення, запуск і оновлення скрипту та його журнал ще не перевірено: це має показати проба синхронізації.
+На телефоні (Android 12, API 10) працюють: `ScriptPackage.read`, `ScriptStore` (`install` для нового скрипту й для оновлення, `find`, `remove`), `grantedAfter`, `ScriptLog.entries`, `LuaEngine.syntaxError`, `ItemFiles:import` для макросу, `exportMacros`, `exportGestureLayout` і `ItemFileReference.build`. Перевірено на файлі `.lua` без дозволів. Не перевірено: архів `.zip`, `codeFilesOf`, завантаження жестів із файлу.
 
+- Встановлений скрипт запускається відразу, а помилка під час його роботи з'являється в його журналі.
 - `ScriptPackage.read` вимагає в маніфесті `id`, `name`, `author`, `minApiVersion` і `testedApiVersion`. Без будь-якого з них файл відхилено.
 
 | Потрібне | Назва |
@@ -144,7 +145,7 @@ https://github.com/aaron-gh/SandFly/blob/master/docs/reference/item-files.md
 | Журнал скрипту, до 300 останніх записів | `scripting.ScriptLog`, `entries(id)` |
 | Код встановленого скрипту | `scripting.ScriptStore`, `codeFilesOf(id)` |
 | Записати жести, макроси тощо у файл | `backup.ItemFiles`: `exportGestureLayout`, `exportGestureProfiles`, `exportMacros`, `exportApps` та інші |
-| Довідка з командами цього телефону | `backup.ItemFileReference`, `build(context)`. Розрахована на екран налаштувань, але зі скрипту на телефоні спрацювала, за 3,8 секунди |
+| Довідка з командами цього телефону | `backup.ItemFileReference`, `build(context)`. Розрахована на екран налаштувань, але зі скрипту на телефоні працює. Триває 2,6–3,8 секунди, тож після неї потрібна пауза |
 
 - `ScriptPackage.read` перевіряє маніфест, але не синтаксис решти коду.
 - `ScriptStore.update` не дає нових дозволів. Рахувати їх через `grantedAfter` і викликати `install`.
@@ -168,6 +169,7 @@ https://github.com/aaron-gh/SandFly/blob/master/docs/reference/item-files.md
 ## Час роботи й пам'ять
 
 - Один виклик скрипту може тривати до 2 секунд. Довшу роботу ділити на частини.
+- Один довгий виклик Java SandFly не обриває, але потім може зупинити скрипт помилкою «The script ran out of time», якої `pcall` не ловить. На телефоні так і сталося. Тому відразу після такого виклику ставити `sf.sleep`: після паузи відлік часу починається знову.
 - На відповідь мережі SandFly чекає щонайбільше 60 секунд.
 - Скрипт на вимогу (`onDemand = true`) вивантажується приблизно за 2 секунди після кінця роботи. Жест, клавіша чи пункт меню, які призначила людина, цього не змінюють.
 - Скрипт із `menu = true` не може бути на вимогу. Він завантажений постійно, крім часу, коли екран вимкнено або SandFly призупинено.
