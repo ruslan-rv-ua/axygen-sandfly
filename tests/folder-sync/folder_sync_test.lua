@@ -1022,6 +1022,19 @@ do -- останні зміни
   P:window()
 end
 
+do -- приклади з опису скрипту й заготовка папки
+  local file = assert(io.open('scripts/folder-sync.md', 'rb'))
+  local text = file:read('a'):gsub('\r', '')
+  file:close()
+  local P = phone()
+  for path, json in text:gmatch('Збережіть його як `([^`]+)`:\n\n```json\n(.-)```') do P:put('SandFly/' .. path, json) end
+  for _, folder in ipairs({ 'scripts', 'macros', 'gestures' }) do P:put('SandFly/' .. folder .. '/README.md', '# Опис') end
+  P:wait(8000)
+  same(P:window(), '', 'приклади без помилок')
+  check(P.macros['Привіт'], 'приклад макросу')
+  same(P.profiles['Мій профіль'] and P.profiles['Мій профіль'].pref_shortcut_up, 'MACRO:Привіт', 'приклад профілю жестів')
+end
+
 do -- завеликий журнал
   local P = phone()
   P:put('SandFly/phone-log.txt', ('рядок\n'):rep(95320))
