@@ -17,7 +17,7 @@
 local manifest = {
   id = 'axygen.unlock',
   name = 'Розблокування',
-  version = '2026.12.23',
+  version = '2026.12.26',
   author = 'Ruslan Iskov',
   description = 'Вводить збережений PIN-код на екрані блокування за одним жестом. PIN-код зберігає зашифрованим. Пароля й графічного ключа не вводить.',
   homepage = 'https://github.com/ruslan-rv-ua/axygen-sandfly/blob/main/scripts/unlock.md',
@@ -36,11 +36,12 @@ local manifest = {
       key = 'sound',
       type = 'list',
       title = 'Під час уведення PIN-коду',
-      default = 'mute',
+      default = 'start',
       options = {
+        { value = 'start', label = 'Один сигнал на початку' },
         { value = 'mute', label = 'Заглушати SandFly' },
         { value = 'speak', label = 'Не заглушати SandFly' },
-        { value = 'beep', label = 'Звукові сигнали' },
+        { value = 'beep', label = 'Сигнал на кожну цифру' },
       },
     },
     {
@@ -83,6 +84,7 @@ local ENABLE_MS = 1000 -- скільки чекати, доки поле PIN-к�
 local RESULT_MS = 3000 -- скільки чекати, доки телефон перевірить PIN-код
 local MUTE_MS = 10000 -- більше SandFly не дозволяє
 local BEEP_HZ, BEEP_MS = 880, 40
+local START_MS = 100 -- сигнал на початку один, тож довший, щоб його не пропустити
 
 -- Ідентифікатори, за якими видно, що просить телефон. Так вони звуться в самому Android.
 local IDS = '^(key_?[0-9]|delete_button)$|sim_?(pin|puk|perso)|pukEntry|lockPattern|passwordEntry|pinEntry'
@@ -518,6 +520,11 @@ local function unlock()
   local pin, problem = load_pin()
   if not pin and keyguard:isDeviceLocked() then
     return problem
+  end
+
+  -- Панель PIN-коду відкривається не одразу, тому сигнал каже, що жест спрацював.
+  if sf.settings.get('sound') == 'start' then
+    sf.playTone(BEEP_HZ, START_MS)
   end
 
   -- Чуже вікно буває й на мить, наприклад меню, яке саме закривається.
