@@ -2,7 +2,7 @@
 id: doc-1
 title: Внутрішня будова SandFly для скриптів
 created_date: '2026-12-26T03:30:13Z'
-updated_date: '2026-12-26T06:18:06Z'
+updated_date: '2026-12-26T06:28:45Z'
 ---
 Що з'ясовано про внутрішню будову SandFly під час роботи над скриптами. Цього немає в офіційному довіднику, тому після оновлення SandFly воно може змінитися. Спершу шукайте потрібне в довіднику API, а сюди заглядайте, коли там відповіді немає.
 
@@ -128,7 +128,7 @@ https://github.com/aaron-gh/SandFly/blob/master/docs/reference/item-files.md
 - Макрос, якого в самому файлі немає, `import` знаходить за назвою серед макросів телефону. Номери (`id`) з файлу діють лише всередині цього файлу.
 - Функції `export…` пишуть у командах внутрішні номери макросів і профілів і додають до жестів макроси, які ті запускають.
 - Чи однакові два макроси, каже `equals` об'єктів, які дає `macros.Macros.macroFromJson`: так не заважають поля, яких у файлі немає.
-- Файл скрипту, як його встановлює SandFly, пише `scripting.ScriptFiles.write(файли, потік)`: `.lua` або архів. На телефоні ще не перевірено.
+- Файл скрипту, як його встановлює SandFly, пише `scripting.ScriptFiles.write(файли, потік)`: `.lua` або архів. Код дає `ScriptStore.codeFilesOf`. На телефоні працює.
 - `replaced(service, текст)` заздалегідь каже, що буде замінено. `describe(service, результат)` дає підсумок українською.
 - `Macros.INSTANCE:macroFromJson('[…]')` читає макрос, нічого не записуючи. Поле `id` обов'язкове. SandFly мовчки відкидає невідомі кроки й поля, тому результат треба порівняти з тим, що дали.
 - `Macros:describe(service, крок)` показує крок словами. `Macros:analyze(кроки)`, поле `problem`, каже, чи правильно закрито умови й повтори.
@@ -138,7 +138,7 @@ https://github.com/aaron-gh/SandFly/blob/master/docs/reference/item-files.md
 
 ## Встановлення скриптів зі скрипту
 
-На телефоні (Android 12, API 10) працюють: `ScriptPackage.read`, `ScriptStore` (`install` для нового скрипту й для оновлення, `find`, `remove`), `grantedAfter`, `ScriptLog.entries`, `LuaEngine.syntaxError`, `ItemFiles:import` для макросу, `exportMacros`, `exportGestureLayout` і `ItemFileReference.build`. Перевірено на файлах `.lua` і `.zip`, зокрема з дозволом на вікна. Файли архіву дає `getFiles()`: загорніть його в `java.util.TreeMap` і йдіть через `firstKey` та `higherKey`. Не перевірено: `codeFilesOf`, завантаження жестів із файлу.
+На телефоні (Android 12, API 10) працюють: `ScriptPackage.read`, `ScriptStore` (`install` для нового скрипту й для оновлення, `find`, `remove`), `grantedAfter`, `ScriptLog.entries`, `LuaEngine.syntaxError`, `ItemFiles:import` для макросу, `exportMacros`, `exportGestureLayout` і `ItemFileReference.build`. Перевірено на файлах `.lua` і `.zip`, зокрема з дозволом на вікна. Файли архіву дає `getFiles()`: загорніть його в `java.util.TreeMap` і йдіть через `firstKey` та `higherKey`. Завантаження жестів із файлу теж працює.
 
 - Встановлений скрипт запускається відразу, а помилка під час його роботи з'являється в його журналі.
 - `ScriptLog.entries` дає найновіші записи першими. Після перезапуску SandFly журнал порожній.
