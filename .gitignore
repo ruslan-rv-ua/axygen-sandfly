@@ -1,0 +1,10 @@
+# Тимчасові робочі файли, лише на цьому комп'ютері
+/tmp/
+
+# Проміжні файли перевірок
+/tests/**/out_*.txt
+/tests/**/*.tsv
+__pycache__/
+
+# Створюється з коду SandFly, як саме — у tests/settings-assistant/README.md
+/tests/settings-assistant/all-settings/phone.json
