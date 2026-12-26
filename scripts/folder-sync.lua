@@ -17,7 +17,7 @@
 local manifest = {
   id = 'axygen.folder-sync',
   name = 'Синхронізація з папкою',
-  version = '2026.12.26.2',
+  version = '2026.12.26.3',
   author = 'Ruslan Iskov',
   description = 'Стежить за папкою на телефоні й відразу переносить у SandFly скрипти, макроси й жести, які в ній з\'явилися або змінилися. Згоди не питає. Для тих, хто пише скрипти.',
   homepage = 'https://github.com/ruslan-rv-ua/axygen-sandfly/blob/main/scripts/folder-sync.md',
@@ -347,7 +347,8 @@ local FOLDERS = {
     lists = { 'gestureProfiles', 'apps', 'macros' } },
 }
 
--- Обробляє файл. Повертає, чи все в ньому вдалося, а якщо ні, то чи взято хоч щось.
+-- Обробляє файл. Повертає, чи все в ньому вдалося. Якщо взято не все, повертає ще функцію, яка про це
+-- повідомляє: файл можуть обробити ще раз, а казати треба один раз.
 local function process(file)
   local old = done[file.path]
   -- Записуємо до встановлення, щоб невдалий файл не встановлювати без кінця.
@@ -369,17 +370,22 @@ local function process(file)
   remarks = remarks or {}
   entry.failed = remarks[1] and true or nil
   save_done()
-  note('Встановлено ' .. file.label .. ', ' .. summary)
-  for i, remark in ipairs(remarks) do
-    note('НЕ ВСЕ у ' .. file.label .. ': ' .. remark)
-    if i <= MAX_REMARKS then
-      add_problem(file.label, 'взято не все. ' .. remark)
+  if not remarks[1] then
+    note('Встановлено ' .. file.label .. ', ' .. summary)
+    return true
+  end
+  return false, function()
+    note('Встановлено не все з ' .. file.label .. ', ' .. summary)
+    for i, remark in ipairs(remarks) do
+      note('НЕ ВСЕ у ' .. file.label .. ': ' .. remark)
+      if i <= MAX_REMARKS then
+        add_problem(file.label, 'взято не все. ' .. remark)
+      end
+    end
+    if #remarks > MAX_REMARKS then
+      add_problem(file.label, 'взято не все. Решта зауважень у журналі: ' .. #remarks - MAX_REMARKS)
     end
   end
-  if #remarks > MAX_REMARKS then
-    add_problem(file.label, 'взято не все. Решта зауважень у журналі: ' .. #remarks - MAX_REMARKS)
-  end
-  return not remarks[1], true
 end
 
 local function kind_of(file, from)
@@ -507,11 +513,11 @@ local function check()
       else
         sf.sleep(10)
         applied = applied + 1
-        local complete, partly = process(file)
+        local complete, report = process(file)
         if complete then
           installed = installed + 1
-        elseif partly then
-          incomplete[#incomplete + 1] = file
+        elseif report then
+          incomplete[#incomplete + 1] = { file = file, report = report }
         else
           failed = failed + 1
         end
@@ -523,14 +529,19 @@ local function check()
     end
   end
   -- Файл міг згадувати макрос чи скрипт, який прийшов разом із ним, але оброблено його пізніше.
-  for _, file in ipairs(incomplete) do
+  for _, item in ipairs(incomplete) do
+    local complete, report = false, item.report
     if applied > 1 then
       sf.sleep(10)
+      complete, report = process(item.file)
     end
-    if applied > 1 and process(file) then
+    if complete then
       installed = installed + 1
     else
       failed = failed + 1
+      if report then
+        report()
+      end
     end
   end
   last_look = now

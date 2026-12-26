@@ -40,7 +40,7 @@ MUTANTS = [
     ('чужі списки', "if list and whole(list:length()) > 0 then", 'if false then'),
     ('відкинуті кроки', 'if lost > 0 then', 'if false then'),
     ('незакрита умова', '      if problem then\n        remarks', '      if false then\n        remarks'),
-    ('другий прохід', 'if applied > 1 and process(file) then', 'if false then'),
+    ('другий прохід', '    if applied > 1 then\n', '    if false then\n'),
     ('порожній файл', 'if whole(result:getGestures()) == 0 and', 'if false and'),
     ('зауваження', 'entry.failed = remarks[1] and true or nil', 'entry.failed = nil'),
     ('перенесені записи', '        seen[entry.id] = fresh[1].time\n', ''),

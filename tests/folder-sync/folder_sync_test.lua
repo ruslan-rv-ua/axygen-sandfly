@@ -692,6 +692,12 @@ do -- макроси, які згадують один одного
   P:put('SandFly/macros/a.json', macro('А', run('NEMA')), 5)
   P:wait(8000)
   same(P:window(), 'macros/a.json: взято не все. А: невідома команда NEMA', 'невідома команда')
+  P:put('SandFly/macros/a.json', macro('А', run('NEMA')), 55)
+  P:put('SandFly/macros/c.json', macro('В', run('NEXT')), 55)
+  P:wait(8000)
+  local _, times = log_of(P):gsub('невідома команда NEMA', '')
+  same(times, 2, 'зауваження в журналі по разу на кожну зміну файлу')
+  P:window()
   local before = P.imports
   P:wait(20000)
   same(P.imports, before, 'сам не повторює')
