@@ -17,7 +17,7 @@
 local manifest = {
   id = 'axygen.weather',
   name = 'Погода',
-  version = '2026.12.23.1',
+  version = '2026.12.26',
   author = 'Ruslan Iskov',
   description = 'Каже поточну погоду у вибраному місті. Дані OpenWeatherMap; потрібен власний ключ доступу.',
   homepage = 'https://github.com/ruslan-rv-ua/axygen-sandfly/blob/main/scripts/weather.md',
@@ -90,6 +90,7 @@ local function say_weather()
     return
   end
 
+  sf.speak('Дізнаюся погоду')
   local query = city:find(',', 1, true) and city or city .. ',ua'
   local ok, response = pcall(
     sf.fetch,
