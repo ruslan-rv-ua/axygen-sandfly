@@ -1,0 +1,19 @@
+project_name: "axygen-sandfly"
+backlog_data_version: "v2.0.2"
+default_status: "To Do"
+statuses: ["To Do", "In Progress", "Done"]
+labels: []
+date_format: "yyyy-mm-dd"
+max_column_width: 20
+auto_open_browser: true
+default_port: 6420
+browser_hostname: "127.0.0.1"
+remote_operations: true
+auto_commit: false
+filesystem_only: false
+bypass_git_hooks: false
+auto_assign_document_ids: true
+check_active_branches: true
+active_branch_days: 0
+task_prefix: "task"
+definition_of_done: ["Опис скрипту й таблицю в scripts/README.md оновлено, якщо зміна їх стосується", "Перевірки на комп'ютері пройшли", "Сказано, що саме перевірено на телефоні, а що ні"]
